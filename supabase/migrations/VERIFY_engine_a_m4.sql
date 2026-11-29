@@ -1,4 +1,4 @@
--- VERIFY_engine_a_m4.sql (draft v12)
+-- VERIFY_engine_a_m4.sql (draft v13)
 -- NOT A MIGRATION. Read-only. Run as postgres right after
 -- 20261128120000_engine_a_m4_nutrition_writes.sql.
 -- Setup statements, then one SELECT. The setup fixes search_path for this
@@ -328,19 +328,23 @@ WITH problems(p) AS (
                         AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
                         AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
                         AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
-              AND EXISTS (SELECT 1 FROM pg_class cc WHERE cc.oid = i.inhrelid AND cc.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = cc.relowner
-                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
-                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
-                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
-                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
-                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
-                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
-                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
-                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
-                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
-                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
-                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
-                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE'))))
+              AND EXISTS (SELECT 1 FROM pg_class cc WHERE cc.oid = i.inhrelid AND cc.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')))
+              -- A partition of a managed table: clients reach it only through
+              -- the parent (no direct grant), and it adds nothing that would
+              -- run with another role's rights (no own trigger, no rule, no
+              -- SECURITY DEFINER routine in its expressions). Its owner is
+              -- then irrelevant: a routed row runs nothing as that owner.
+              AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY['anon', 'authenticated']) r
+                               WHERE has_table_privilege(r, i.inhrelid, 'INSERT') OR has_table_privilege(r, i.inhrelid, 'UPDATE')
+                                  OR has_table_privilege(r, i.inhrelid, 'DELETE') OR has_table_privilege(r, i.inhrelid, 'TRUNCATE')
+                                  OR has_any_column_privilege(r, i.inhrelid, 'INSERT') OR has_any_column_privilege(r, i.inhrelid, 'UPDATE'))
+              AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = i.inhrelid AND NOT t.tgisinternal AND t.tgparentid = 0)
+              AND NOT EXISTS (SELECT 1 FROM pg_rewrite rw WHERE rw.ev_class = i.inhrelid AND rw.rulename <> '_RETURN')
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_proc f ON f.oid = d.refobjid
+                               WHERE d.refclassid = 'pg_proc'::regclass AND f.prosecdef
+                                 AND ((d.classid = 'pg_attrdef'::regclass AND d.objid IN (SELECT ad.oid FROM pg_attrdef ad WHERE ad.adrelid = i.inhrelid))
+                                   OR (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = i.inhrelid))
+                                   OR (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT x.indexrelid FROM pg_index x WHERE x.indrelid = i.inhrelid)))))
   UNION ALL
   --     (d) No rewrite rule (other than a view's _RETURN) on nutrition_plans,
   --     profiles or any client-writable relation.
