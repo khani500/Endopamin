@@ -1,4 +1,4 @@
--- PRECHECK_engine_a_m4.sql (draft v11)
+-- PRECHECK_engine_a_m4.sql (draft v12)
 -- NOT A MIGRATION. Read-only pre-apply check for
 -- 20261128120000_engine_a_m4_nutrition_writes.sql. Run as postgres in the SQL
 -- Editor BEFORE the forward file, after a clean VERIFY_engine_a_m3.sql.
@@ -171,10 +171,31 @@ WITH problems(p) AS (
   --     or column INSERT, UPDATE, DELETE, TRUNCATE): such a trigger would
   --     run privileged code on a client write without any EXECUTE check.
   --     Invoker trigger functions run as the client, so C2 and C6 cover them.
+  --     Supabase-managed exemption (auth, storage, realtime): an object
+  --     there is exempt only when its owner is not a superuser, has no
+  --     BYPASSRLS, is not postgres, cannot write nutrition_plans, cannot
+  --     delete or truncate profiles and cannot execute the three writers.
+  --     Such code runs as that owner, and PostgreSQL refuses SET ROLE inside
+  --     SECURITY DEFINER functions and referential actions, so the owner's
+  --     memberships give it nothing more.
   SELECT 'SECURITY DEFINER trigger on a client-writable relation: '
          || t.tgrelid::regclass::text || '.' || t.tgname || ' -> ' || f.oid::regprocedure::text
     FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
    WHERE NOT t.tgisinternal AND f.prosecdef
+     AND NOT ((SELECT r.relnamespace FROM pg_class r WHERE r.oid = t.tgrelid) IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime'))
+              AND f.pronamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = f.proowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
      AND EXISTS (SELECT 1 FROM (WITH RECURSIVE reach(oid) AS (
                 SELECT oid FROM pg_roles WHERE rolname IN ('anon', 'authenticated')
                 UNION
@@ -254,13 +275,26 @@ WITH problems(p) AS (
                          WHERE has_table_privilege(r, c.oid, 'INSERT') OR has_table_privilege(r, c.oid, 'UPDATE')
                             OR has_table_privilege(r, c.oid, 'DELETE') OR has_table_privilege(r, c.oid, 'TRUNCATE')
                             OR has_any_column_privilege(r, c.oid, 'INSERT') OR has_any_column_privilege(r, c.oid, 'UPDATE'))) AND c.relkind <> 'r'
+     AND NOT (c.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = c.relowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
   UNION ALL
   --     (c) No inheritance or partitioning involving nutrition_plans,
   --     profiles or any client-writable relation.
   SELECT 'inheritance involves a protected or client-writable relation: '
          || i.inhrelid::regclass::text || ' -> ' || i.inhparent::regclass::text
     FROM pg_inherits i
-   WHERE i.inhrelid IN (SELECT c.oid FROM pg_class c
+   WHERE (i.inhrelid IN (SELECT c.oid FROM pg_class c
           WHERE c.relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
             AND EXISTS (SELECT 1 FROM unnest(ARRAY['anon', 'authenticated']) r
                          WHERE has_table_privilege(r, c.oid, 'INSERT') OR has_table_privilege(r, c.oid, 'UPDATE')
@@ -271,8 +305,34 @@ WITH problems(p) AS (
                          WHERE has_table_privilege(r, c.oid, 'INSERT') OR has_table_privilege(r, c.oid, 'UPDATE')
                             OR has_table_privilege(r, c.oid, 'DELETE') OR has_table_privilege(r, c.oid, 'TRUNCATE')
                             OR has_any_column_privilege(r, c.oid, 'INSERT') OR has_any_column_privilege(r, c.oid, 'UPDATE')))
-      OR i.inhrelid IN ('public.profiles'::regclass, 'public.nutrition_plans'::regclass)
-      OR i.inhparent IN ('public.profiles'::regclass, 'public.nutrition_plans'::regclass)
+          OR i.inhrelid IN ('public.profiles'::regclass, 'public.nutrition_plans'::regclass)
+          OR i.inhparent IN ('public.profiles'::regclass, 'public.nutrition_plans'::regclass))
+     AND NOT (EXISTS (SELECT 1 FROM pg_class pc WHERE pc.oid = i.inhparent AND pc.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = pc.relowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
+              AND EXISTS (SELECT 1 FROM pg_class cc WHERE cc.oid = i.inhrelid AND cc.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = cc.relowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE'))))
   UNION ALL
   --     (d) No rewrite rule (other than a view's _RETURN) on nutrition_plans,
   --     profiles or any client-writable relation.
@@ -319,10 +379,10 @@ WITH problems(p) AS (
     ('engine_a_set_planning_revision', '', '26ade24015119e6d8aea4fc226ab719ce85e346e5df770859bd21f280ebfb9b5', 'v', 'search_path=pg_catalog, public'),
     ('engine_a_utf8', 'text', '2ebff47fd44cdad275f1eec3e7d1a73a764f19f488cbc5ad40a5048c93445d41', 'i', 'search_path=pg_catalog'),
     ('engine_a_writer_locks', '', '01cc0b3dd172b470a8c82b78cffb2638a49a89c4fb47f78ddceaa8f5489682b5', 'v', 'search_path=pg_catalog, public'),
-    ('profile_safety_fingerprint', 'text,text[],text,text,text', 'ab86d6c3e11569af5b0da814e4efa5be252c9a1081792e84a441965160937cb3', 'i', 'search_path=pg_catalog'),
-    ('protect_onboarding_completed_latch', '', '4918a83948cd4bf0bc11d99f2d7b4008d63c3e3e893caa89e8373ebcfe9629f6', 'v', NULL),
-    ('protect_profile_billing_columns', '', 'e6df148553a78efa33c6b0ac405306460b1b5bd27d881b08292d79ceb7d4ea05', 'v', NULL),
-    ('set_profile_safety_fingerprint', '', 'bf14f901c10d5eede714d88fa49c092dbbe543667bd0af3b37482ee4647f6469', 'v', 'search_path=pg_catalog, public')
+    ('profile_safety_fingerprint', 'text,text[],text,text,text', 'a3dad6048240a57de32320c26a6fb33b5ad41e12bbe80e97d99bcd08920ab69d', 'i', 'search_path=pg_catalog'),
+    ('protect_onboarding_completed_latch', '', '3f36eb126d39837f996c3e48250fb6407a5c7deab1137619c031e857090fce8f', 'v', NULL),
+    ('protect_profile_billing_columns', '', '7d7bf2b5e83983f9871856b1826adc88be34b2897d4d6d7fb3ebd06839d0d08f', 'v', NULL),
+    ('set_profile_safety_fingerprint', '', '2e0cf256af950263540cd1f7b86878badf99ca3037ce994fd43e4128ede34da2', 'v', 'search_path=pg_catalog, public')
   ) AS pp(name, args, sha, vol, config)
    WHERE (SELECT count(*) FROM pg_proc f WHERE f.pronamespace = 'public'::regnamespace AND f.proname = pp.name) <> 1
       OR NOT coalesce((SELECT f.proowner = 'postgres'::regrole AND NOT f.prosecdef AND f.provolatile::text = pp.vol
@@ -397,6 +457,19 @@ WITH problems(p) AS (
   SELECT 'expression on a client-writable relation references a SECURITY DEFINER routine: ' || f.oid::regprocedure::text
     FROM pg_depend d JOIN pg_proc f ON f.oid = d.refobjid
    WHERE d.refclassid = 'pg_proc'::regclass AND f.prosecdef
+     AND NOT (f.pronamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = f.proowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
      AND ((d.classid = 'pg_attrdef'::regclass AND d.objid IN (SELECT ad.oid FROM pg_attrdef ad WHERE ad.adrelid IN (SELECT c.oid FROM pg_class c
             WHERE c.relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
               AND EXISTS (SELECT 1 FROM unnest(ARRAY['anon', 'authenticated']) r
@@ -485,21 +558,27 @@ UNION ALL SELECT 'planner support of ' || p.oid::text, p.prosupport::oid FROM pg
                           ',' ORDER BY a.privilege_type COLLATE "C")
        FROM pg_class c, aclexplode(c.relacl) a
       WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'anon'::regrole), 'none')
-         || ', expected DELETE, REFERENCES, SELECT, TRIGGER, TRUNCATE from postgres without grant option'
+         || ', expected DELETE, REFERENCES, SELECT, TRIGGER, TRUNCATE (and MAINTAIN on PostgreSQL 17) from postgres without grant option'
    WHERE (SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable,
                           ',' ORDER BY a.privilege_type COLLATE "C")
        FROM pg_class c, aclexplode(c.relacl) a
       WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'anon'::regrole) IS DISTINCT FROM 'DELETE/postgres/false,REFERENCES/postgres/false,SELECT/postgres/false,TRIGGER/postgres/false,TRUNCATE/postgres/false'
+     AND (SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable, ',' ORDER BY a.privilege_type COLLATE "C")
+            FROM pg_class c, aclexplode(c.relacl) a
+           WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'anon'::regrole) IS DISTINCT FROM 'DELETE/postgres/false,MAINTAIN/postgres/false,REFERENCES/postgres/false,SELECT/postgres/false,TRIGGER/postgres/false,TRUNCATE/postgres/false'
   UNION ALL
   SELECT 'authenticated grants on profiles are ' || coalesce((SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable,
                           ',' ORDER BY a.privilege_type COLLATE "C")
        FROM pg_class c, aclexplode(c.relacl) a
       WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'authenticated'::regrole), 'none')
-         || ', expected DELETE, REFERENCES, SELECT, TRIGGER, TRUNCATE from postgres without grant option'
+         || ', expected DELETE, REFERENCES, SELECT, TRIGGER, TRUNCATE (and MAINTAIN on PostgreSQL 17) from postgres without grant option'
    WHERE (SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable,
                           ',' ORDER BY a.privilege_type COLLATE "C")
        FROM pg_class c, aclexplode(c.relacl) a
       WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'authenticated'::regrole) IS DISTINCT FROM 'DELETE/postgres/false,REFERENCES/postgres/false,SELECT/postgres/false,TRIGGER/postgres/false,TRUNCATE/postgres/false'
+     AND (SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable, ',' ORDER BY a.privilege_type COLLATE "C")
+            FROM pg_class c, aclexplode(c.relacl) a
+           WHERE c.oid = 'public.profiles'::regclass AND a.grantee = 'authenticated'::regrole) IS DISTINCT FROM 'DELETE/postgres/false,MAINTAIN/postgres/false,REFERENCES/postgres/false,SELECT/postgres/false,TRIGGER/postgres/false,TRUNCATE/postgres/false'
   UNION ALL
   SELECT 'client path deletes profiles: ' || CASE WHEN x.via THEN 'through a referential action' ELSE 'directly' END
     FROM (WITH RECURSIVE
@@ -561,6 +640,19 @@ UNION ALL SELECT 'planner support of ' || p.oid::text, p.prosupport::oid FROM pg
          WHERE (r.op = 'd' AND k.confdeltype IN ('c', 'n', 'd'))
             OR (r.op = 'u' AND k.confupdtype IN ('c', 'n', 'd')))
     SELECT rel, op, via FROM reach) x WHERE x.via
+     AND NOT EXISTS (SELECT 1 FROM pg_class mc WHERE mc.oid = x.rel AND mc.relnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname IN ('auth', 'storage', 'realtime')) AND EXISTS (SELECT 1 FROM pg_roles o WHERE o.oid = mc.relowner
+                        AND NOT o.rolsuper AND NOT o.rolbypassrls AND o.rolname <> 'postgres'
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.nutrition_plans', 'TRUNCATE')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'INSERT')
+                        AND NOT has_any_column_privilege(o.oid, 'public.nutrition_plans', 'UPDATE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'DELETE')
+                        AND NOT has_table_privilege(o.oid, 'public.profiles', 'TRUNCATE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_plan(uuid,uuid,text,text,text,text,date,integer,date,jsonb,jsonb)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.replace_user_plans_atomic(uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text,uuid)'), 'EXECUTE')
+                        AND NOT has_function_privilege(o.oid, to_regprocedure('public.engine_a_save_current_decision(uuid,uuid,uuid,text,text,date,integer,date,jsonb,jsonb,text,text)'), 'EXECUTE')))
   UNION ALL
   SELECT 'client path reaches nutrition_plans through a referential action (' || x.op || ')'
     FROM (WITH RECURSIVE
