@@ -27,12 +27,30 @@ const absent = (value) => value == null || (typeof value === 'string' && value.t
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const failure = (field, reason) => ({ ok: false, errors: [{ field, reason }] });
+// Equipment-contract revisions the Engine A serving path may request (sign-off 2, step 1A).
+const SUPPORTED_REVISIONS = new Set(['home_kit_v1']);
+
+/** undefined means no revision (today's output, unchanged); a string names the requested revision;
+ * null means the options cannot be honored. */
+function requestedRevision(options) {
+  if (options === undefined) return undefined;
+  if (!record(options)) return null;
+  const revision = options.equipmentContractRevision;
+  if (revision === undefined) return undefined;
+  return SUPPORTED_REVISIONS.has(revision) ? revision : null;
+}
 
 /** Pure stored-profile boundary. Success validates inputs only; injury enforcement
  * and independent output validation are still required before generation/serving.
  * No body measurements are consumed because no reviewed planning rule needs them.
+ * options.equipmentContractRevision: only 'home_kit_v1' is accepted. Without it the result is
+ * exactly the 1.0.4-compatible output. With it, equipment resolves under that revision, both
+ * context revision stamps are set, and context.storedDurationMinutes carries the raw stored value
+ * (context.durationMinutes keeps the effective value: stored 90 is 75).
  */
-export function normalizeEngineProfile(row) {
+export function normalizeEngineProfile(row, options) {
+  const revision = requestedRevision(options);
+  if (revision === null) return failure('options', 'unsupported_revision');
   if (!record(row)) return failure('profile', 'invalid_row');
   const errors = [];
   const add = (field, reason) => errors.push({ field, reason });
@@ -65,7 +83,9 @@ export function normalizeEngineProfile(row) {
     && ![20, 30, 45, 60, 75, 90].includes(row.session_duration)) {
     add('session_duration', 'unsupported_duration');
   }
-  const equipment = resolveEquipmentCapability(row.equipment, row.equipment_extras);
+  const equipment = revision === undefined
+    ? resolveEquipmentCapability(row.equipment, row.equipment_extras)
+    : resolveEquipmentCapability(row.equipment, row.equipment_extras, { revision });
   if (equipment.equipmentStatus !== EQUIPMENT_STATUS_OK) {
     const field = equipment.equipmentStatusReason === EQUIPMENT_STATUS_REASON_EXTRAS
       ? 'equipment_extras' : 'equipment';
@@ -100,21 +120,27 @@ export function normalizeEngineProfile(row) {
     add('safety_fingerprint', 'invalid_safety_token');
   }
   if (errors.length) return { ok: false, errors };
+  const context = {
+    userId: row.id,
+    age: Number(row.age),
+    gender,
+    goal: row.goal,
+    tier: row.experience,
+    location: row.location,
+    daysPerWeek: row.days_per_week,
+    durationMinutes: row.session_duration === 90 ? 75 : row.session_duration,
+    equipmentBucket: equipment.equipmentBucket,
+    equipmentContext: { availableEquipment: equipment.availableEquipment, goal: row.goal },
+    priorityMuscles: absent(priority) || priority.toLowerCase() === 'no preference' ? [] : [priority],
+  };
+  if (revision !== undefined) {
+    context.storedDurationMinutes = row.session_duration;
+    context.equipmentContext.equipmentContractRevision = revision;
+    context.equipmentContractRevision = revision;
+  }
   return {
     ok: true,
-    context: {
-      userId: row.id,
-      age: Number(row.age),
-      gender,
-      goal: row.goal,
-      tier: row.experience,
-      location: row.location,
-      daysPerWeek: row.days_per_week,
-      durationMinutes: row.session_duration === 90 ? 75 : row.session_duration,
-      equipmentBucket: equipment.equipmentBucket,
-      equipmentContext: { availableEquipment: equipment.availableEquipment, goal: row.goal },
-      priorityMuscles: absent(priority) || priority.toLowerCase() === 'no preference' ? [] : [priority],
-    },
+    context,
     injuryState,
     healthState,
     safetyToken: row.safety_fingerprint,
@@ -123,8 +149,9 @@ export function normalizeEngineProfile(row) {
 
 /** The caller must supply userId from its verified authenticated session only.
  * This unwired helper does not authenticate requests or accept profile snapshots.
+ * options is forwarded unchanged to normalizeEngineProfile.
  */
-export async function readEngineProfile({ supabase, userId }) {
+export async function readEngineProfile({ supabase, userId, options }) {
   if (typeof userId !== 'string' || absent(userId)) return failure('userId', 'missing_authenticated_user');
   let result;
   try {
@@ -138,5 +165,5 @@ export async function readEngineProfile({ supabase, userId }) {
   if (record(row) && Object.hasOwn(row, 'id') && !absent(row.id) && row.id !== userId) {
     return failure('id', 'ownership_mismatch');
   }
-  return normalizeEngineProfile(row);
+  return normalizeEngineProfile(row, options);
 }
