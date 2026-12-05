@@ -37022,6 +37022,7 @@ export const EXERCISE_REGISTRY = [
   "resolverDefaultEligible": true,
   "catalogVisibility": "hidden",
   "planEligibility": "eligible",
+  "displayName": "Seated Band Hamstring Curl",
   "hasCues": false
  },
  {

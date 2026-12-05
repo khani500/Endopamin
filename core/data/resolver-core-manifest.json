@@ -5,13 +5,68 @@
  "files": [
   {
    "path": "data/exerciseRegistryIndex.js",
-   "sha256": "3329a9ac5a6ba2317b24002131ea4cbd795ec22e0da737e36f77d16c6bc5cb0d",
-   "bytes": 1394299
+   "sha256": "303aaf22e2392f1f88baf38c27fd634dce640bcab137096914283507f844fff4",
+   "bytes": 1394346
+  },
+  {
+   "path": "lib/plan/artifactServingV1.js",
+   "sha256": "3ae6c7141bdf31ce0a7751c864dac38b9e0014d71cd71500d10b04a1a543dde1",
+   "bytes": 4667
+  },
+  {
+   "path": "lib/plan/c6CalendarV1.js",
+   "sha256": "44bda51ee8cb9a00e9948ce0d9934db045363e84da7dd02b29d68d7a4c1d5d9b",
+   "bytes": 4549
+  },
+  {
+   "path": "lib/plan/c6EquipmentV1.js",
+   "sha256": "27c63208f491f4d1850be7349041e61c1d209d2fc6f4e864487c9bb84768c166",
+   "bytes": 2606
+  },
+  {
+   "path": "lib/plan/c6PayloadV1.js",
+   "sha256": "d8e02d8bb40fde8cf369f6689366e9d86e392f7d34aa5a62af5272333390b8c1",
+   "bytes": 10496
+  },
+  {
+   "path": "lib/plan/c6PolicyDataV1.js",
+   "sha256": "4e5c2a56e9c429f09a83e17e2a991cb97d724b6177ac294db6858056bfab81b9",
+   "bytes": 20722
+  },
+  {
+   "path": "lib/plan/c6PrescriptionV1.js",
+   "sha256": "7f6554a8beb3b9a13e2974218b199fe137d337fe5a57c02b33df0f229b1719b4",
+   "bytes": 21772
+  },
+  {
+   "path": "lib/plan/c6ValidatorV1.js",
+   "sha256": "eda2557da6368d2965ef989c7fc1db543f8c99b1a1f08a1bfc442585052a1ca6",
+   "bytes": 43132
+  },
+  {
+   "path": "lib/plan/c6WeekRulesV1.js",
+   "sha256": "a187bda11dd1eb0700531abc09e0aa2bd7ef6768de1b088aefe39371f6a90433",
+   "bytes": 18929
   },
   {
    "path": "lib/plan/capabilityMap.js",
    "sha256": "df328cdebdd708631e5ec7b6de434c8213894137d2642972264921932c1e8bcd",
    "bytes": 13355
+  },
+  {
+   "path": "lib/plan/eligibilityRosterV1.js",
+   "sha256": "f041189ecc912e52cf760715993564eb5206182d1398c2ce481ef2c50f39ef95",
+   "bytes": 24324
+  },
+  {
+   "path": "lib/plan/eligibilityV1.js",
+   "sha256": "c8546bae55e9f540706a1dbe3e2a3666785124b4ff97265acf6c4291ff9f1ab2",
+   "bytes": 7128
+  },
+  {
+   "path": "lib/plan/engineServingV1.js",
+   "sha256": "d5aa525f7222bdd0c2f86aa63db95cf616663fbff254e96a12a5065bd41ed18d",
+   "bytes": 4334
   },
   {
    "path": "lib/plan/engineWeekV3.js",
@@ -42,6 +97,11 @@
    "path": "lib/plan/muscleVolumeGroups.js",
    "sha256": "642e1a321746d2b341f73449d585e882530078af248b5d2cb082235c07d22ee1",
    "bytes": 6614
+  },
+  {
+   "path": "lib/plan/planDataMapperV2.js",
+   "sha256": "5996de01703d8138595b4d9ee285eb6e37f1c02da9aa362d5b992c8e114da5ff",
+   "bytes": 17568
   },
   {
    "path": "lib/plan/prescriptionResolver.js",
@@ -119,6 +179,11 @@
    "bytes": 31679
   },
   {
+   "path": "lib/plan/trainingCalendarV1.js",
+   "sha256": "efea0e3ba65a59dd9c9754b4f20969cb2c36f53c3ea1937b8b6a4f4a6e30e679",
+   "bytes": 6483
+  },
+  {
    "path": "lib/plan/v3ShadowDelivery.js",
    "sha256": "5c64e412363853077f46042006679b2c4d4fdf0191fc95d2f75574f39dc271f4",
    "bytes": 21359
@@ -139,5 +204,5 @@
    "bytes": 20424
   }
  ],
- "coreHash": "649a957c2055b3aaa1207f4e7f5d177bb22600c5578e16ef70726d0ed83c77b2"
+ "coreHash": "909e49e11eeaaef2c36c317c492676a91056d741b2896297e75475b6a5cd10f3"
 }
