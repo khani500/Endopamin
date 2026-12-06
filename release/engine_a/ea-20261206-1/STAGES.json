@@ -1,0 +1,77 @@
+{
+  "ids": "all",
+  "evidence": true,
+  "run": "EVIDENCE",
+  "generated": 422,
+  "artifacts": 420,
+  "stages": {
+    "0": {
+      "status": "PASS"
+    },
+    "1": {
+      "status": "PASS",
+      "count": 1800,
+      "offered": 420,
+      "exclusions": 2,
+      "notInRoster": 1378,
+      "spyRefusals": 1380,
+      "spyEngineCalls": 0
+    },
+    "2": {
+      "status": "PASS",
+      "count": 422,
+      "threeDigestMatches": 422,
+      "lineageMapperRefusals": 2,
+      "lineageRowRefusals": 2
+    },
+    "3": {
+      "status": "PASS",
+      "count": 420,
+      "mapped": 420,
+      "c6": 420,
+      "roundTrips": 420,
+      "effortChecked": 420,
+      "typedLineageRefusals": 2
+    },
+    "4": {
+      "status": "PASS",
+      "count": 420
+    },
+    "5": {
+      "status": "PASS",
+      "count": 420,
+      "revisionOne": 420,
+      "negatives": [
+        "artifact_byte",
+        "payload_pin",
+        "snapshot_extra",
+        "exclusion",
+        "non_roster"
+      ]
+    },
+    "6": {
+      "status": "PASS",
+      "count": 18,
+      "caseIds": [
+        "stored_75",
+        "stored_15",
+        "stored_120",
+        "days_1",
+        "days_7",
+        "unknown_tier",
+        "unknown_goal",
+        "unknown_bucket",
+        "door_anchor_without_bands",
+        "priority",
+        "injuries",
+        "health_reported",
+        "health_empty",
+        "underage",
+        "required_field_missing",
+        "unknown_gender",
+        "unknown_location",
+        "bad_safety_fingerprint"
+      ]
+    }
+  }
+}
