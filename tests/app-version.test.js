@@ -52,14 +52,14 @@ const enforcingConfig = {
 };
 
 describe('committed site/app-config.json', () => {
-  it('ships with enforcement on and the 1.0.3 minimums', () => {
+  it('ships with enforcement on and the 1.0.5 minimums', () => {
     const config = readAppConfig();
     expect(config).toEqual({
       minVersion: {
         enforce: true,
         rejectMissing: false,
-        ios: { version: '1.0.3', build: null },
-        android: { versionCode: 12 },
+        ios: { version: '1.0.5', build: null },
+        android: { versionCode: 15 },
       },
       storeUrls: {
         ios: 'https://apps.apple.com/app/id6784407758',
