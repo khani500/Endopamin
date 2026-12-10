@@ -1,12 +1,15 @@
 -- 20261128120000_engine_a_m4_nutrition_writes.sql
--- Draft v13 (Codex v1-v12 reviews resolved; production PRECHECK differences), see README_M4.md).
+-- Draft v14 (v13 = Codex v1-v12 reviews resolved, applied 2026-11-28 and dropped
+-- 2026-12-03; v14 adds the re-apply path, see CHANGES_v14.md and README_M4.md).
 -- UNEXECUTED until reviewed by Codex and approved by the owner.
 -- Do not supabase db push. Apply by hand in the SQL Editor (clipboard method).
 -- Pre-apply check: PRECHECK_engine_a_m4.sql (read-only, PASS).
 -- Post-apply check: VERIFY_engine_a_m4.sql (read-only, one row PASS).
 -- Reverse: 20261128120001_drop_engine_a_m4_nutrition_writes.sql (manual only).
--- First apply only: refuses any ledger state other than exactly M1-M3
--- applied with no M4 row.
+-- Runs only when the latest ledger state is exactly M1-M3 applied with M4
+-- absent (first apply) or M4 dropped (re-apply, v14). On re-apply the current
+-- nutrition_plans and profiles catalogs must equal the pre-M4 catalogs
+-- recorded in the last M4 applied row, in every key.
 --
 -- Design: SIGNOFF2_1D_DB_DESIGN_v2.md section 2.15 and section 5 row M4.
 --
@@ -580,10 +583,10 @@ UNION ALL SELECT 'planner support of ' || p.oid::text, p.prosupport::oid FROM pg
   SELECT 'ledger: latest state is ' || coalesce((SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C")
        FROM (SELECT DISTINCT ON (step) step, action FROM public.engine_a_migration_events
               ORDER BY step, id DESC) x), 'empty')
-         || ', expected exactly M1-M3 applied with no M4 row (first apply only)'
-   WHERE (SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C")
+         || ', expected exactly M1-M3 applied with M4 absent (first apply) or dropped (re-apply)'
+   WHERE coalesce((SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C")
        FROM (SELECT DISTINCT ON (step) step, action FROM public.engine_a_migration_events
-              ORDER BY step, id DESC) x) IS DISTINCT FROM 'M1:applied,M2:applied,M3:applied'
+              ORDER BY step, id DESC) x) IN ('M1:applied,M2:applied,M3:applied', 'M1:applied,M2:applied,M3:applied,M4:dropped'), false) IS NOT TRUE
   UNION ALL
   SELECT 'authenticated grants are ' || coalesce((SELECT string_agg(a.privilege_type || '/' || a.grantor::regrole::text || '/' || a.is_grantable,
                           ',' ORDER BY a.privilege_type COLLATE "C")
@@ -781,7 +784,131 @@ UNION ALL SELECT 'planner support of ' || p.oid::text, p.prosupport::oid FROM pg
          WHERE (r.op = 'd' AND k.confdeltype IN ('c', 'n', 'd'))
             OR (r.op = 'u' AND k.confupdtype IN ('c', 'n', 'd')))
     SELECT rel, op, via FROM reach) x JOIN pg_rewrite r ON r.ev_class = x.rel AND r.rulename <> '_RETURN'
-   WHERE x.via) x(p);
+   WHERE x.via
+  UNION ALL
+  SELECT 'ledger: M4 is dropped but the last M4 applied row has no catalog_before or catalog_before_profiles array'
+   WHERE (SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C")
+       FROM (SELECT DISTINCT ON (step) step, action FROM public.engine_a_migration_events
+              ORDER BY step, id DESC) x) = 'M1:applied,M2:applied,M3:applied,M4:dropped'
+     AND (jsonb_typeof((SELECT e.evidence -> 'catalog_before' FROM public.engine_a_migration_events e WHERE e.step = 'M4' AND e.action = 'applied' ORDER BY e.id DESC LIMIT 1) -> 'acl') IS DISTINCT FROM 'array' OR jsonb_typeof((SELECT e.evidence -> 'catalog_before_profiles' FROM public.engine_a_migration_events e WHERE e.step = 'M4' AND e.action = 'applied' ORDER BY e.id DESC LIMIT 1) -> 'acl') IS DISTINCT FROM 'array')
+  UNION ALL
+  SELECT r.p FROM (
+  SELECT 'nutrition_plans.' || k || ' differs from the recorded pre-M4 catalog (re-apply after drop)'
+    FROM (SELECT (WITH acl AS (
+    SELECT coalesce(jsonb_agg(x.e ORDER BY x.e::text COLLATE "C"), '[]'::jsonb) AS m4_acl_v
+      FROM (SELECT jsonb_build_array(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END,
+                                     a.privilege_type, a.is_grantable, a.grantor::regrole::text) AS e
+              FROM pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+             WHERE c.oid = 'public.nutrition_plans'::regclass) x)
+  SELECT jsonb_build_object(
+    'owner', (SELECT c.relowner::regrole::text FROM pg_class c WHERE c.oid = 'public.nutrition_plans'::regclass),
+    'rls', (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = 'public.nutrition_plans'::regclass),
+    'force_rls', (SELECT c.relforcerowsecurity FROM pg_class c WHERE c.oid = 'public.nutrition_plans'::regclass),
+    'acl', (SELECT m4_acl_v FROM acl),
+    'columns', (SELECT coalesce(jsonb_object_agg(a.attname, jsonb_build_object(
+                   'type', format_type(a.atttypid, a.atttypmod),
+                   'not_null', a.attnotnull,
+                   'default', pg_get_expr(d.adbin, d.adrelid),
+                   'generated', a.attgenerated::text,
+                   'identity', a.attidentity::text,
+                   'acl', (SELECT coalesce(jsonb_agg(y.e ORDER BY y.e::text COLLATE "C"), '[]'::jsonb)
+                             FROM (SELECT jsonb_build_array(CASE WHEN ca.grantee = 0 THEN 'PUBLIC' ELSE ca.grantee::regrole::text END,
+                                                            ca.privilege_type, ca.is_grantable, ca.grantor::regrole::text) AS e
+                                     FROM aclexplode(a.attacl) ca) y))), '{}'::jsonb)
+                  FROM pg_attribute a
+                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                 WHERE a.attrelid = 'public.nutrition_plans'::regclass AND a.attnum > 0 AND NOT a.attisdropped),
+    'constraints', (SELECT coalesce(jsonb_object_agg(con.conname, jsonb_build_object(
+                       'type', con.contype::text, 'def', pg_get_constraintdef(con.oid),
+                       'validated', con.convalidated)), '{}'::jsonb)
+                      FROM pg_constraint con WHERE con.conrelid = 'public.nutrition_plans'::regclass),
+    'indexes', (SELECT coalesce(jsonb_object_agg(ic.relname, pg_get_indexdef(i.indexrelid)), '{}'::jsonb)
+                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+                 WHERE i.indrelid = 'public.nutrition_plans'::regclass),
+    'triggers', (SELECT coalesce(jsonb_object_agg(t.tgname, jsonb_build_object(
+                    'def', pg_get_triggerdef(t.oid), 'enabled', t.tgenabled::text)), '{}'::jsonb)
+                   FROM pg_trigger t WHERE t.tgrelid = 'public.nutrition_plans'::regclass AND NOT t.tgisinternal),
+    -- Internal (referential-integrity) triggers, by constraint: each as
+    -- [function, tgtype event bits, enabled state], sorted. Internal names
+    -- carry OIDs, so they are not used.
+    'internal_triggers', (SELECT coalesce(jsonb_object_agg(z.conname, z.trg), '{}'::jsonb)
+                            FROM (SELECT con.conname,
+                                         jsonb_agg(jsonb_build_array(t.tgfoid::regproc::text,
+                                                                     t.tgtype, t.tgenabled::text)
+                                                   ORDER BY t.tgfoid::regproc::text COLLATE "C", t.tgtype) AS trg
+                                    FROM pg_trigger t JOIN pg_constraint con ON con.oid = t.tgconstraint
+                                   WHERE t.tgrelid = 'public.nutrition_plans'::regclass AND t.tgisinternal
+                                   GROUP BY con.conname) z),
+    'policies', (SELECT coalesce(jsonb_object_agg(p.polname, jsonb_build_object(
+                    'cmd', p.polcmd::text, 'permissive', p.polpermissive,
+                    'roles', (SELECT jsonb_agg(z.n ORDER BY z.n COLLATE "C")
+                               FROM (SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE r::regrole::text END AS n
+                                       FROM unnest(p.polroles) r) z),
+                    'using', pg_get_expr(p.polqual, p.polrelid),
+                    'check', pg_get_expr(p.polwithcheck, p.polrelid))), '{}'::jsonb)
+                   FROM pg_policy p WHERE p.polrelid = 'public.nutrition_plans'::regclass))) AS a, (SELECT e.evidence -> 'catalog_before' FROM public.engine_a_migration_events e WHERE e.step = 'M4' AND e.action = 'applied' ORDER BY e.id DESC LIMIT 1) AS b) s,
+         unnest(ARRAY['owner','rls','force_rls','acl','columns','constraints','indexes','triggers','internal_triggers','policies']) k
+   WHERE (s.a -> k) IS DISTINCT FROM (s.b -> k)
+  UNION ALL
+  SELECT 'profiles.' || k || ' differs from the recorded pre-M4 catalog (re-apply after drop)'
+    FROM (SELECT (WITH acl AS (
+    SELECT coalesce(jsonb_agg(x.e ORDER BY x.e::text COLLATE "C"), '[]'::jsonb) AS m4_acl_v
+      FROM (SELECT jsonb_build_array(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END,
+                                     a.privilege_type, a.is_grantable, a.grantor::regrole::text) AS e
+              FROM pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+             WHERE c.oid = 'public.profiles'::regclass) x)
+  SELECT jsonb_build_object(
+    'owner', (SELECT c.relowner::regrole::text FROM pg_class c WHERE c.oid = 'public.profiles'::regclass),
+    'rls', (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = 'public.profiles'::regclass),
+    'force_rls', (SELECT c.relforcerowsecurity FROM pg_class c WHERE c.oid = 'public.profiles'::regclass),
+    'acl', (SELECT m4_acl_v FROM acl),
+    'columns', (SELECT coalesce(jsonb_object_agg(a.attname, jsonb_build_object(
+                   'type', format_type(a.atttypid, a.atttypmod),
+                   'not_null', a.attnotnull,
+                   'default', pg_get_expr(d.adbin, d.adrelid),
+                   'generated', a.attgenerated::text,
+                   'identity', a.attidentity::text,
+                   'acl', (SELECT coalesce(jsonb_agg(y.e ORDER BY y.e::text COLLATE "C"), '[]'::jsonb)
+                             FROM (SELECT jsonb_build_array(CASE WHEN ca.grantee = 0 THEN 'PUBLIC' ELSE ca.grantee::regrole::text END,
+                                                            ca.privilege_type, ca.is_grantable, ca.grantor::regrole::text) AS e
+                                     FROM aclexplode(a.attacl) ca) y))), '{}'::jsonb)
+                  FROM pg_attribute a
+                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                 WHERE a.attrelid = 'public.profiles'::regclass AND a.attnum > 0 AND NOT a.attisdropped),
+    'constraints', (SELECT coalesce(jsonb_object_agg(con.conname, jsonb_build_object(
+                       'type', con.contype::text, 'def', pg_get_constraintdef(con.oid),
+                       'validated', con.convalidated)), '{}'::jsonb)
+                      FROM pg_constraint con WHERE con.conrelid = 'public.profiles'::regclass),
+    'indexes', (SELECT coalesce(jsonb_object_agg(ic.relname, pg_get_indexdef(i.indexrelid)), '{}'::jsonb)
+                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+                 WHERE i.indrelid = 'public.profiles'::regclass),
+    'triggers', (SELECT coalesce(jsonb_object_agg(t.tgname, jsonb_build_object(
+                    'def', pg_get_triggerdef(t.oid), 'enabled', t.tgenabled::text)), '{}'::jsonb)
+                   FROM pg_trigger t WHERE t.tgrelid = 'public.profiles'::regclass AND NOT t.tgisinternal),
+    -- Internal (referential-integrity) triggers, by constraint: each as
+    -- [function, tgtype event bits, enabled state], sorted. Internal names
+    -- carry OIDs, so they are not used.
+    'internal_triggers', (SELECT coalesce(jsonb_object_agg(z.conname, z.trg), '{}'::jsonb)
+                            FROM (SELECT con.conname,
+                                         jsonb_agg(jsonb_build_array(t.tgfoid::regproc::text,
+                                                                     t.tgtype, t.tgenabled::text)
+                                                   ORDER BY t.tgfoid::regproc::text COLLATE "C", t.tgtype) AS trg
+                                    FROM pg_trigger t JOIN pg_constraint con ON con.oid = t.tgconstraint
+                                   WHERE t.tgrelid = 'public.profiles'::regclass AND t.tgisinternal
+                                   GROUP BY con.conname) z),
+    'policies', (SELECT coalesce(jsonb_object_agg(p.polname, jsonb_build_object(
+                    'cmd', p.polcmd::text, 'permissive', p.polpermissive,
+                    'roles', (SELECT jsonb_agg(z.n ORDER BY z.n COLLATE "C")
+                               FROM (SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE r::regrole::text END AS n
+                                       FROM unnest(p.polroles) r) z),
+                    'using', pg_get_expr(p.polqual, p.polrelid),
+                    'check', pg_get_expr(p.polwithcheck, p.polrelid))), '{}'::jsonb)
+                   FROM pg_policy p WHERE p.polrelid = 'public.profiles'::regclass))) AS a, (SELECT e.evidence -> 'catalog_before_profiles' FROM public.engine_a_migration_events e WHERE e.step = 'M4' AND e.action = 'applied' ORDER BY e.id DESC LIMIT 1) AS b) s,
+         unnest(ARRAY['owner','rls','force_rls','acl','columns','constraints','indexes','triggers','internal_triggers','policies']) k
+   WHERE (s.a -> k) IS DISTINCT FROM (s.b -> k)) r(p)
+   WHERE (SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C")
+       FROM (SELECT DISTINCT ON (step) step, action FROM public.engine_a_migration_events
+              ORDER BY step, id DESC) x) = 'M1:applied,M2:applied,M3:applied,M4:dropped') x(p);
   IF v IS NOT NULL THEN
     RAISE EXCEPTION 'M4 precondition failed: %', v;
   END IF;
