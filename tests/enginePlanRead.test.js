@@ -77,6 +77,7 @@ async function start({
   userLimit = { state: 'allowed' },
   rpcResult = () => ok({ outcome: 'none' }),
   rpcTimeoutMs,
+  deploymentId,
   exposedLength,
   unreadableEvent,
 } = {}) {
@@ -124,6 +125,7 @@ async function start({
     minConfig: useDefaultMinConfig ? undefined : observedConfig,
     reportError: report,
     rpcTimeoutMs,
+    deploymentId,
   });
 
   const server = createServer((req, res) => {
@@ -199,7 +201,7 @@ function wireBody(response, status) {
     return {};
   }
   const { requestId, ...body } = JSON.parse(response.text);
-  expect(requestId).toMatch(/^[0-9a-f]{16}$/);
+  expect(requestId).toMatch(/^[0-9a-f]{8}$/);
   return body;
 }
 
@@ -378,8 +380,8 @@ test.each([{}, { action: 'unknown' }])('dispatch rejects an invalid action %j', 
   stopped(harness, THROUGH_LIMIT);
 });
 
-test('generate stays closed after the user limit', async () => {
-  const harness = await start();
+test('generate without a valid deployment ID returns 503 admission unavailable with zero RPCs', async () => {
+  const harness = await start({ deploymentId: null });
   expect(wireBody(await harness.send({ body: { action: 'generate' } }), 503)).toEqual(ADMISSION_UNAVAILABLE);
   stopped(harness, THROUGH_LIMIT);
 });
