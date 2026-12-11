@@ -10,6 +10,7 @@ export const LIMITS = {
   gemini: { ipPerMinute: 100, userPerMinute: 20, daily: 300 },
   tts: { ipPerMinute: 150, userPerMinute: 30, daily: 500 },
   'replace-plans': { ipPerMinute: 30, userPerMinute: 5 },
+  'engine-plan': { ipPerMinute: 30, userPerMinute: 12 },
   'save-profile': { ipPerMinute: 60, userPerMinute: 10 },
   'entitlement-sync': { ipPerMinute: 30, userPerMinute: 6 },
   'exercise-media': { ipPerMinute: 120, userPerMinute: 30 },
@@ -129,6 +130,11 @@ async function handleUnavailable(res, { endpoint, layer, failure, subject, failC
   return false;
 }
 
+async function reportUnavailable({ endpoint, layer, failure, subject }) {
+  logEvent('ratelimit.limiter_unavailable', { endpoint, layer, failure, subject });
+  await reportOutage(endpoint, failure);
+}
+
 function minuteRetryAfter(reset) {
   return Math.max(1, Math.ceil((Number(reset) - Date.now()) / 1000) || 1);
 }
@@ -136,45 +142,91 @@ function minuteRetryAfter(reset) {
 // Abuse layer, before auth, keyed by client IP. Always fails open.
 // Returns true to continue; otherwise the 429 response has been sent.
 export async function checkIpAbuseLimit(req, res, { endpoint, requestId } = {}) {
+  const outcome = await evaluateIpAbuseLimit(req, { endpoint, requestId });
+  if (outcome.state === 'unavailable') return true;
+  if (outcome.state === 'allowed') return true;
+  send(res, {
+    status: 429, code: 'rate_limited', message: RATE_LIMIT_MESSAGES.minute,
+    retryAfter: outcome.retryAfter, requestId,
+  });
+  return false;
+}
+
+// Non-sending abuse-layer result used by Engine A. It performs the same
+// limiter call and outage accounting as the legacy wrapper.
+export async function evaluateIpAbuseLimit(req, { endpoint, requestId } = {}) {
   const { ipPerMinute } = limitsFor(endpoint);
   const ip = getClientIp(req);
   const subject = hashIp(ip);
   const limiter = getLimiter(`rl:v2:ip:${endpoint}`, Ratelimit.slidingWindow(ipPerMinute, '60 s'));
   const outcome = await runLimit(limiter, ip);
   if (outcome.state === 'unavailable') {
-    return handleUnavailable(res, {
-      endpoint, layer: 'ip', failure: outcome.failure, subject, failClosed: false, requestId,
-    });
+    await reportUnavailable({ endpoint, layer: 'ip', failure: outcome.failure, subject });
+    return {
+      state: 'unavailable', retryAfter: OUTAGE_RETRY_AFTER_SEC,
+      limit: null, remaining: null, reset: null, failure: outcome.failure,
+    };
   }
-  if (outcome.state === 'allowed') return true;
-  const retryAfter = minuteRetryAfter(outcome.result.reset);
-  logEvent('ratelimit.minute_rejected', { endpoint, layer: 'ip', subject, retryAfter });
-  send(res, {
-    status: 429, code: 'rate_limited', message: RATE_LIMIT_MESSAGES.minute, retryAfter, requestId,
-  });
-  return false;
+  const result = outcome.result;
+  const retryAfter = outcome.state === 'limited' ? minuteRetryAfter(result.reset) : null;
+  if (outcome.state === 'limited') {
+    logEvent('ratelimit.minute_rejected', { endpoint, layer: 'ip', subject, retryAfter });
+  }
+  return {
+    state: outcome.state, retryAfter, limit: result.limit ?? null,
+    remaining: result.remaining ?? null, reset: result.reset ?? null, failure: null,
+  };
 }
 
 // Per-user minute limit, after auth. paid endpoints fail closed (503) when the limiter is unavailable.
 export async function checkUserMinuteLimit(res, { endpoint, userId, paid = false, requestId } = {}) {
+  const outcome = await evaluateUserMinuteLimit({ endpoint, userId, requestId });
+  if (outcome.state === 'unavailable') {
+    if (!paid) return true;
+    logEvent('ratelimit.paid_blocked_unavailable', {
+      endpoint, layer: 'user', failure: outcome.failure, subject: userId,
+      retryAfter: OUTAGE_RETRY_AFTER_SEC,
+    });
+    send(res, {
+      status: 503, code: 'temporarily_unavailable', message: RATE_LIMIT_MESSAGES.unavailable,
+      retryAfter: OUTAGE_RETRY_AFTER_SEC, requestId,
+    });
+    return false;
+  }
+  res.setHeader('X-RateLimit-Limit', String(outcome.limit));
+  res.setHeader('X-RateLimit-Remaining', String(outcome.remaining));
+  if (outcome.state === 'allowed') return true;
+  send(res, {
+    status: 429, code: 'rate_limited', message: RATE_LIMIT_MESSAGES.minute,
+    retryAfter: outcome.retryAfter, requestId,
+  });
+  return false;
+}
+
+// Non-sending per-user result used by Engine A. `paid` remains a property of
+// the legacy wrapper; the evaluator always reports the raw limiter state.
+export async function evaluateUserMinuteLimit({ endpoint, userId, requestId } = {}) {
   const { userPerMinute } = limitsFor(endpoint);
   const limiter = getLimiter(`rl:v2:user:${endpoint}`, Ratelimit.slidingWindow(userPerMinute, '60 s'));
   const outcome = await runLimit(limiter, String(userId));
   if (outcome.state === 'unavailable') {
-    return handleUnavailable(res, {
-      endpoint, layer: 'user', failure: outcome.failure, subject: userId, failClosed: paid, requestId,
+    await reportUnavailable({ endpoint, layer: 'user', failure: outcome.failure, subject: userId });
+    return {
+      state: 'unavailable', retryAfter: OUTAGE_RETRY_AFTER_SEC,
+      limit: null, remaining: null, reset: null, failure: outcome.failure,
+    };
+  }
+  const result = outcome.result;
+  const retryAfter = outcome.state === 'limited' ? minuteRetryAfter(result.reset) : null;
+  if (outcome.state === 'limited') {
+    logEvent('ratelimit.minute_rejected', {
+      endpoint, layer: 'user', subject: userId, retryAfter,
     });
   }
-  const { limit, remaining, reset } = outcome.result;
-  res.setHeader('X-RateLimit-Limit', String(limit));
-  res.setHeader('X-RateLimit-Remaining', String(remaining));
-  if (outcome.state === 'allowed') return true;
-  const retryAfter = minuteRetryAfter(reset);
-  logEvent('ratelimit.minute_rejected', { endpoint, layer: 'user', subject: userId, retryAfter });
-  send(res, {
-    status: 429, code: 'rate_limited', message: RATE_LIMIT_MESSAGES.minute, retryAfter, requestId,
-  });
-  return false;
+  return {
+    state: outcome.state, retryAfter, limit: result.limit ?? null,
+    remaining: result.remaining ?? null, reset: result.reset ?? null, failure: null,
+  };
 }
 
 // Daily paid quota per user, per UTC day (fixed window aligned to 00:00 UTC).

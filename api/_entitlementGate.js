@@ -3,8 +3,7 @@ import { hasEffectiveAccess, reconcileUser } from './_entitlement.js';
 import { reportError } from './_sentry.js';
 
 // Server-side entitlement gate for paid endpoints. Non-entitled = read-only.
-// A definite "inactive" is the only thing that blocks: every verification
-// failure allows the request (fail open) and is reported.
+// Verification failures are reported. Callers can opt into refusal on failure.
 
 export const ENFORCEMENT_ENV = 'ENTITLEMENT_ENFORCEMENT';
 export const SUBSCRIPTION_REQUIRED_CODE = 'subscription_required';
@@ -19,10 +18,10 @@ export const NEGATIVE_RECHECK_TTL_MS = 3 * 60 * 1000;
 export const POSITIVE_RECHECK_TTL_MS = 24 * 60 * 60 * 1000;
 
 // At most one re-verification attempt per user in this window, per function
-// instance, whatever its outcome. Inside the window the row is trusted.
+// instance, whatever its outcome. Refuse mode also checks the cached outcome.
 export const REVALIDATE_COOLDOWN_MS = 10 * 60 * 1000;
 
-// A re-verification slower than this lets the request through (fail open).
+// A verification slower than this is treated as a verification failure.
 export const REVALIDATE_TIMEOUT_MS = 2500;
 
 // The cooldown map is emptied when it reaches this size.
@@ -47,14 +46,22 @@ export function resetRevalidateCooldownForTests() {
   lastRevalidateAttempt.clear();
 }
 
-function inRevalidateCooldown(userId, nowMs) {
-  const last = lastRevalidateAttempt.get(userId);
-  return last !== undefined && nowMs - last >= 0 && nowMs - last < REVALIDATE_COOLDOWN_MS;
+function attemptInCooldown(userId, nowMs) {
+  const entry = lastRevalidateAttempt.get(userId);
+  if (!entry) return null;
+  const age = nowMs - entry.atMs;
+  return age >= 0 && age < REVALIDATE_COOLDOWN_MS ? entry : null;
 }
 
-function recordRevalidateAttempt(userId, nowMs) {
+function startRevalidateAttempt(userId, nowMs) {
   if (lastRevalidateAttempt.size >= REVALIDATE_COOLDOWN_MAX_ENTRIES) lastRevalidateAttempt.clear();
-  lastRevalidateAttempt.set(userId, nowMs);
+  const entry = { atMs: nowMs, result: 'pending' };
+  lastRevalidateAttempt.set(userId, entry);
+  return entry;
+}
+
+function completeRevalidateAttempt(userId, entry, result) {
+  if (lastRevalidateAttempt.get(userId) === entry) entry.result = result;
 }
 
 function shouldReport(endpoint, code, nowMs) {
@@ -132,6 +139,12 @@ function sendSubscriptionRequired(res, requestId) {
   return true;
 }
 
+function sendEntitlementUnavailable(res, requestId) {
+  res.setHeader('Retry-After', '30');
+  res.status(503).json({ code: 'entitlement_unavailable', requestId });
+  return true;
+}
+
 // -> { result } | { threw: true } | { timedOut: true }. Never rejects.
 // The race does not cancel reconcile: after a timeout it may still finish (and
 // write) or fail, but nothing waits for it. Its rejection is always handled.
@@ -157,8 +170,8 @@ async function reconcileWithTimeout(reconcile, admin, userId, { setTimer, clearT
 /**
  * Handlers call, after the user is authenticated:
  *   if (await enforceEntitlement(req, res, { admin, userId, endpoint, requestId })) return;
- * Resolves true only when it sent the 402.
- * OFF (shadow mode): never blocks; logs "entitlement.would_block" for a request
+ * Resolves true after sending 402 or 503.
+ * OFF (shadow mode): logs "entitlement.would_block" for a request
  * that ON would not let straight through. It never calls RevenueCat for a
  * non-effective row, but it does re-verify a stale effective row (at most once
  * per REVALIDATE_COOLDOWN_MS per user per instance), which calls RevenueCat and
@@ -166,8 +179,11 @@ async function reconcileWithTimeout(reconcile, admin, userId, { setTimer, clearT
  * deps (tests only): { env, now, reconcile, report, log, setTimer, clearTimer }.
  */
 export async function enforceEntitlement(req, res, {
-  admin, userId, endpoint, requestId, deps = {},
+  admin, userId, endpoint, requestId, onVerificationFailure = 'allow', deps = {},
 } = {}) {
+  if (onVerificationFailure !== 'allow' && onVerificationFailure !== 'refuse') {
+    throw new TypeError("onVerificationFailure must be 'allow' or 'refuse'");
+  }
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
   const reconcile = deps.reconcile ?? reconcileUser;
@@ -182,14 +198,16 @@ export async function enforceEntitlement(req, res, {
     log('entitlement.check_failed', {
       endpoint, userId, code, enforcement: enforcementOn ? 'on' : 'off', requestId, ...extra,
     });
-    if (!shouldReport(endpoint, code, now().getTime())) return false;
-    try {
-      await report(new Error(code), {
-        area: 'entitlement-gate', code, endpoint, userId, requestId,
-      });
-    } catch {
-      // Error reporting must never turn an allowed request into a failure.
+    if (shouldReport(endpoint, code, now().getTime())) {
+      try {
+        await report(new Error(code), {
+          area: 'entitlement-gate', code, endpoint, userId, requestId,
+        });
+      } catch {
+        // Error reporting must never turn an allowed request into a failure.
+      }
     }
+    if (onVerificationFailure === 'refuse') return sendEntitlementUnavailable(res, requestId);
     return false;
   }
 
@@ -211,31 +229,53 @@ export async function enforceEntitlement(req, res, {
   if (action === 'allow') return false;
 
   if (action === 'revalidate') {
+    function handleInactiveRevalidation() {
+      const fields = {
+        endpoint, userId, rowState, verified: 'revalidate', result: 'inactive', ...clientFields(req), requestId,
+      };
+      if (!enforcementOn) {
+        log('entitlement.would_block', fields);
+        return false;
+      }
+      log('entitlement.blocked', fields);
+      return sendSubscriptionRequired(res, requestId);
+    }
+
     const startMs = now().getTime();
-    if (inRevalidateCooldown(userId, startMs)) return false;
-    recordRevalidateAttempt(userId, startMs);
+    const cachedAttempt = attemptInCooldown(userId, startMs);
+    if (cachedAttempt) {
+      if (onVerificationFailure === 'refuse') {
+        const { result } = cachedAttempt;
+        if (result === 'pending' || result === 'failed') return sendEntitlementUnavailable(res, requestId);
+        if (result === 'inactive') return handleInactiveRevalidation();
+      }
+      return false;
+    }
+    const attempt = startRevalidateAttempt(userId, startMs);
 
     const outcome = await reconcileWithTimeout(reconcile, admin, userId, { setTimer, clearTimer });
-    if (outcome.timedOut) return failOpen('entitlement_gate_revalidate_timeout', { rowState });
-    if (outcome.threw) return failOpen('entitlement_gate_revalidate_threw', { rowState });
+    if (outcome.timedOut) {
+      completeRevalidateAttempt(userId, attempt, 'failed');
+      return failOpen('entitlement_gate_revalidate_timeout', { rowState });
+    }
+    if (outcome.threw) {
+      completeRevalidateAttempt(userId, attempt, 'failed');
+      return failOpen('entitlement_gate_revalidate_threw', { rowState });
+    }
     const { result } = outcome;
     if (!result || result.ok !== true) {
       const code = result?.skipped
         ? 'entitlement_gate_revalidate_skipped'
         : 'entitlement_gate_revalidate_failed';
+      completeRevalidateAttempt(userId, attempt, 'failed');
       return failOpen(code, { rowState });
     }
-    if (result.active === true) return false;
-
-    const fields = {
-      endpoint, userId, rowState, verified: 'revalidate', result: 'inactive', ...clientFields(req), requestId,
-    };
-    if (!enforcementOn) {
-      log('entitlement.would_block', fields);
+    if (result.active === true) {
+      completeRevalidateAttempt(userId, attempt, 'active');
       return false;
     }
-    log('entitlement.blocked', fields);
-    return sendSubscriptionRequired(res, requestId);
+    completeRevalidateAttempt(userId, attempt, 'inactive');
+    return handleInactiveRevalidation();
   }
 
   if (action === 'would_block') {

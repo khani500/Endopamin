@@ -117,6 +117,7 @@ function fakeAdmin({
   gender = 'female', age = 28, daysPerWeek = FIXTURE_DAYS_PER_WEEK, userId = 'user-1',
   rpcError = null, rpcData = null, storedOperation = null, storedReadError = null,
   attemptRow = null, attemptReadError = null, profileExtra = {},
+  entitlementError = null, entitlementThrows = false,
 } = {}) {
   const calls = { rpc: [], from: [] };
   return {
@@ -138,6 +139,10 @@ function fakeAdmin({
               return query;
             },
             maybeSingle: async () => {
+              if (table === 'user_entitlements') {
+                if (entitlementThrows) throw new Error('entitlement read exploded');
+                return { data: null, error: entitlementError };
+              }
               // The replay-mismatch read of the stored operation label.
               if (table === 'workout_plans' && cols === 'operation') {
                 if (storedReadError === 'throw') throw new Error('read exploded');
@@ -184,10 +189,11 @@ async function postReplace(payload, {
   gender = 'female', age = 28, daysPerWeek = FIXTURE_DAYS_PER_WEEK, useRealReportMessage = false,
   rpcError = null, rpcData = null, storedOperation = null, storedReadError = null,
   attemptRow = null, attemptReadError = null, headers = {}, profileExtra = {},
+  entitlementError = null, entitlementThrows = false,
 } = {}) {
   const admin = fakeAdmin({
     gender, age, daysPerWeek, rpcError, rpcData, storedOperation, storedReadError,
-    attemptRow, attemptReadError, profileExtra,
+    attemptRow, attemptReadError, profileExtra, entitlementError, entitlementThrows,
   });
   const res = fakeRes();
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -918,6 +924,19 @@ describe('handleRequest stored age gate', () => {
       requestId: 'abcd1234',
     });
     expect(res.body).not.toHaveProperty('code');
+    expect(admin.calls.rpc).toHaveLength(0);
+  });
+});
+
+describe('handleRequest DB8 entitlement refusal', () => {
+  it.each([
+    ['read error', { entitlementError: { message: 'entitlement unavailable' } }],
+    ['read throw', { entitlementThrows: true }],
+  ])('returns 503 and performs zero RPC calls on entitlement %s', async (_name, setup) => {
+    const { res, admin } = await postReplace(body(), setup);
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['Retry-After']).toBe('30');
+    expect(res.body).toEqual({ code: 'entitlement_unavailable', requestId: 'abcd1234' });
     expect(admin.calls.rpc).toHaveLength(0);
   });
 });

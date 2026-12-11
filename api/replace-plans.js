@@ -760,7 +760,7 @@ export async function handleRequest(req, res, requestId, deps = {}) {
 
   if (!(await checkUserMinuteLimit(res, { endpoint: 'replace-plans', userId, requestId }))) return;
   if (await enforceEntitlement(req, res, {
-    admin, userId, endpoint: 'replace-plans', requestId,
+    admin, userId, endpoint: 'replace-plans', requestId, onVerificationFailure: 'refuse',
   })) return;
 
   const validated = validatePlanRequest(req.body);

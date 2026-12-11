@@ -85,6 +85,11 @@ function fakeReq(ip = '203.0.113.7') {
   return { headers: { 'x-forwarded-for': `${ip}, 10.0.0.1` } };
 }
 
+function seedWindow(prefix, identifier, windowMs, used) {
+  const bucket = Math.floor(Date.now() / windowMs);
+  upstash.counts.set(`${prefix}:${identifier}:${bucket}`, used);
+}
+
 let limiter;
 let warn;
 
@@ -308,5 +313,142 @@ describe('Sentry throttle', () => {
     vi.advanceTimersByTime(60 * 1000);
     await limiter.checkUserMinuteLimit(fakeRes(), { endpoint: 'gemini', userId: 'u1', paid: true });
     expect(sentry.reportMessage).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('Engine A evaluators and legacy response bytes', () => {
+  function recordingRes() {
+    const calls = [];
+    return {
+      calls,
+      statusCode: null,
+      body: null,
+      setHeader(key, value) { calls.push([key, String(value)]); },
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+    };
+  }
+
+  it('publishes the Engine A 30/12 budget', () => {
+    expect(limiter.LIMITS['engine-plan']).toEqual({ ipPerMinute: 30, userPerMinute: 12 });
+  });
+
+  it.each([
+    {
+      layer: 'IP', limit: 30, prefix: 'rl:v2:ip:engine-plan', identifier: '203.0.113.7',
+      evaluate: () => limiter.evaluateIpAbuseLimit(fakeReq(), { endpoint: 'engine-plan' }),
+    },
+    {
+      layer: 'user', limit: 12, prefix: 'rl:v2:user:engine-plan', identifier: 'u1',
+      evaluate: () => limiter.evaluateUserMinuteLimit({ endpoint: 'engine-plan', userId: 'u1' }),
+    },
+  ])('returns exact $layer evaluator results for all three states', async ({ limit, prefix, identifier, evaluate }) => {
+    vi.setSystemTime(new Date('2026-09-29T12:00:02.501Z'));
+    const reset = Date.parse('2026-09-29T12:01:00.000Z');
+
+    expect(await evaluate()).toEqual({
+      state: 'allowed', retryAfter: null, limit, remaining: limit - 1, reset, failure: null,
+    });
+
+    seedWindow(prefix, identifier, 60000, limit);
+    expect(await evaluate()).toEqual({
+      state: 'limited', retryAfter: 58, limit, remaining: 0, reset, failure: null,
+    });
+
+    upstash.mode = 'throw';
+    expect(await evaluate()).toEqual({
+      state: 'unavailable', retryAfter: 30, limit: null, remaining: null, reset: null, failure: 'error',
+    });
+  });
+
+  it('keeps the literal legacy limited response and header order', async () => {
+    seedWindow('rl:v2:user:replace-plans', 'u1', 60000, 5);
+    const calls = [];
+    const res = {
+      statusCode: null,
+      body: null,
+      setHeader(key, value) { calls.push([key, value]); },
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+    };
+    expect(await limiter.checkUserMinuteLimit(res, {
+      endpoint: 'replace-plans', userId: 'u1', requestId: 'req1',
+    })).toBe(false);
+    expect(res.statusCode).toBe(429);
+    expect(calls[0][0]).toBe('X-RateLimit-Limit');
+    expect(calls[1][0]).toBe('X-RateLimit-Remaining');
+    expect(calls[2][0]).toBe('Retry-After');
+    expect(JSON.stringify(res.body)).toBe(
+      '{"error":"You\'re sending requests a little too fast. Please wait a moment and try again.","message":"You\'re sending requests a little too fast. Please wait a moment and try again.","code":"rate_limited","requestId":"req1"}',
+    );
+  });
+
+  it('asserts the legacy user limited and allowed wire bytes literally', async () => {
+    seedWindow('rl:v2:user:replace-plans', 'u1', 60000, 5);
+    const limited = recordingRes();
+    await limiter.checkUserMinuteLimit(limited, {
+      endpoint: 'replace-plans', userId: 'u1', requestId: 'req1',
+    });
+    expect(limited.calls).toEqual([
+      ['X-RateLimit-Limit', '5'],
+      ['X-RateLimit-Remaining', '0'],
+      ['Retry-After', '60'],
+    ]);
+    expect(JSON.stringify(limited.body)).toBe(
+      '{"error":"You\'re sending requests a little too fast. Please wait a moment and try again.","message":"You\'re sending requests a little too fast. Please wait a moment and try again.","code":"rate_limited","requestId":"req1"}',
+    );
+
+    const allowed = recordingRes();
+    await limiter.checkUserMinuteLimit(allowed, { endpoint: 'replace-plans', userId: 'u2' });
+    expect(allowed.calls).toEqual([
+      ['X-RateLimit-Limit', '5'],
+      ['X-RateLimit-Remaining', '4'],
+    ]);
+    expect(allowed.body).toBeNull();
+  });
+
+  // Wire fixtures from the 361df1f response path.
+  it.each([
+    ['req-ip', ',"requestId":"req-ip"}'],
+    [undefined, '}'],
+  ])('matches the legacy Gemini IP 429 for request ID %j', async (requestId, ending) => {
+    seedWindow('rl:v2:ip:gemini', '203.0.113.7', 60000, 100);
+    const res = recordingRes();
+    expect(await limiter.checkIpAbuseLimit(fakeReq(), res, { endpoint: 'gemini', requestId })).toBe(false);
+    expect({
+      status: res.statusCode, headers: res.calls, body: JSON.stringify(res.body),
+    }).toEqual({
+      status: 429,
+      headers: [['Retry-After', '60']],
+      body: '{"error":"You\'re sending requests a little too fast. Please wait a moment and try again.","message":"You\'re sending requests a little too fast. Please wait a moment and try again.","code":"rate_limited"' + ending,
+    });
+  });
+
+  it('allows an unpaid user during an outage without setting headers or a body', async () => {
+    upstash.mode = 'throw';
+    const unpaid = recordingRes();
+    expect(await limiter.checkUserMinuteLimit(unpaid, {
+      endpoint: 'replace-plans', userId: 'u-unpaid', paid: false,
+    })).toBe(true);
+    expect(unpaid.calls).toEqual([]);
+    expect(unpaid.body).toBeNull();
+  });
+
+  it.each([
+    ['req-paid', ',"requestId":"req-paid"}'],
+    [undefined, '}'],
+  ])('matches the legacy paid user 503 for request ID %j', async (requestId, ending) => {
+    upstash.mode = 'throw';
+    const paid = recordingRes();
+    expect(await limiter.checkUserMinuteLimit(paid, {
+      endpoint: 'gemini', userId: 'u-paid', paid: true, requestId,
+    })).toBe(false);
+    expect({
+      status: paid.statusCode, headers: paid.calls, body: JSON.stringify(paid.body),
+    }).toEqual({
+      status: 503,
+      headers: [['Retry-After', '30']],
+      body: '{"error":"This feature is temporarily unavailable. Please try again in a moment.","message":"This feature is temporarily unavailable. Please try again in a moment.","code":"temporarily_unavailable"' + ending,
+    });
   });
 });

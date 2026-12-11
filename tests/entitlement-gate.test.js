@@ -10,6 +10,7 @@ const {
   NEGATIVE_RECHECK_TTL_MS,
   POSITIVE_RECHECK_TTL_MS,
   REPORT_THROTTLE_WINDOW_MS,
+  REVALIDATE_COOLDOWN_MAX_ENTRIES,
   REVALIDATE_COOLDOWN_MS,
   REVALIDATE_TIMEOUT_MS,
   decideFromRow,
@@ -35,9 +36,13 @@ const STALE_SYNC = iso(-NEGATIVE_RECHECK_TTL_MS - 60000);
 const RECENT_SYNC = iso(-60000);
 
 const EFFECTIVE_ROW = { active: true, access_expires_at: iso(30 * DAY_MS), last_synced_at: STALE_SYNC };
+const STALE_EFFECTIVE_ROW = { ...EFFECTIVE_ROW, last_synced_at: iso(-POSITIVE_RECHECK_TTL_MS - 60000) };
 const LIFETIME_ROW = { active: true, access_expires_at: null, last_synced_at: STALE_SYNC };
 const inactiveRow = (lastSyncedAt) => ({ active: false, access_expires_at: null, last_synced_at: lastSyncedAt });
 const expiredRow = (lastSyncedAt) => ({ active: true, access_expires_at: iso(-DAY_MS), last_synced_at: lastSyncedAt });
+function staleAdmin() {
+  return fakeAdmin({ row: STALE_EFFECTIVE_ROW });
+}
 
 const VERSION_HEADERS = {
   'x-endopamin-platform': 'ios',
@@ -49,6 +54,10 @@ function fakeRes() {
   return {
     statusCode: null,
     body: undefined,
+    headers: {},
+    setHeader(name, value) {
+      this.headers[name] = value;
+    },
     status(code) {
       this.statusCode = code;
       return this;
@@ -84,7 +93,7 @@ function fakeAdmin({ row = null, error = null, throws = false } = {}) {
 async function run({
   mode, admin = fakeAdmin(), headers = VERSION_HEADERS, reconcileResult, reconcileThrows = false,
   endpoint = 'gemini', now = NOW, log = vi.fn(), report = vi.fn().mockResolvedValue(undefined),
-  reconcileImpl, setTimer, clearTimer,
+  reconcileImpl, setTimer, clearTimer, onVerificationFailure = 'allow', userId = USER, write,
 } = {}) {
   const res = fakeRes();
   const reconcile = vi.fn(reconcileImpl ?? (async () => {
@@ -93,9 +102,10 @@ async function run({
   }));
   const sent = await enforceEntitlement({ headers }, res, {
     admin,
-    userId: USER,
+    userId,
     endpoint,
     requestId: REQUEST_ID,
+    onVerificationFailure,
     deps: {
       env: mode === undefined ? {} : { [ENFORCEMENT_ENV]: mode },
       now: () => now,
@@ -106,6 +116,7 @@ async function run({
       ...(clearTimer ? { clearTimer } : {}),
     },
   });
+  if (!sent) write?.();
   return {
     sent, res, log, report, reconcile, admin,
   };
@@ -478,8 +489,6 @@ describe('enforceEntitlement: Sentry throttle on fail open', () => {
 });
 
 describe('enforceEntitlement: stale effective row is re-verified', () => {
-  const STALE_EFFECTIVE_ROW = { ...EFFECTIVE_ROW, last_synced_at: iso(-POSITIVE_RECHECK_TTL_MS - 60000) };
-  const staleAdmin = () => fakeAdmin({ row: STALE_EFFECTIVE_ROW });
   const at = (offsetMs) => new Date(NOW.getTime() + offsetMs);
   const ACTIVE = { ok: true, active: true, accessExpiresAt: iso(30 * DAY_MS) };
   const INACTIVE = { ok: true, active: false, accessExpiresAt: null };
@@ -593,5 +602,283 @@ describe('enforceEntitlement: stale effective row is re-verified', () => {
 
     expectAllowed(await run({ ...shared, admin: staleAdmin(), now: at(REVALIDATE_COOLDOWN_MS) }));
     expect(reconcileImpl).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('enforceEntitlement: DB8 refusal mode', () => {
+  function expectUnavailable(outcome) {
+    expect(outcome.sent).toBe(true);
+    expect(outcome.res.statusCode).toBe(503);
+    expect(outcome.res.body).toEqual({ code: 'entitlement_unavailable', requestId: REQUEST_ID });
+    expect(outcome.res.headers['Retry-After']).toBe('30');
+  }
+
+  const verificationFailures = [
+    ['threw', { reconcileThrows: true }],
+    ['skipped', { reconcileResult: { skipped: 'no_profile' } }],
+    ['failed', { reconcileResult: { ok: false } }],
+    ['timeout', {
+      reconcileImpl: () => new Promise(() => {}),
+      setTimer: (fire) => queueMicrotask(fire),
+      clearTimer: () => {},
+    }],
+  ];
+
+  describe.each([
+    ['reconcile', fakeAdmin],
+    ['revalidate', staleAdmin],
+  ])('%s failure', (branch, makeAdmin) => {
+    it.each(verificationFailures)('refuses when verification %s', async (failure, setup) => {
+      const outcome = await run({
+        mode: 'on', onVerificationFailure: 'refuse', admin: makeAdmin(), ...setup,
+      });
+      expect(outcome.reconcile).toHaveBeenCalledTimes(1);
+      expectUnavailable(outcome);
+      expect(outcome.log).toHaveBeenCalledWith('entitlement.check_failed', expect.objectContaining({
+        code: 'entitlement_gate_' + branch + '_' + failure,
+      }));
+    });
+  });
+
+  it.each([
+    ['error', { error: { message: 'boom' } }],
+    ['throw', { throws: true }],
+  ])('keeps a row-read %s outside the revalidation cooldown', async (_label, setup) => {
+    const first = await run({ mode: 'on', onVerificationFailure: 'refuse', admin: fakeAdmin(setup) });
+    expectUnavailable(first);
+    expect(first.reconcile).not.toHaveBeenCalled();
+
+    const second = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+      reconcileResult: { ok: true, active: true },
+    });
+    expectAllowed(second);
+    expect(second.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it('revalidates a stale effective row after a missing-row reconcile failure', async () => {
+    const first = await run({ mode: 'on', onVerificationFailure: 'refuse', reconcileResult: { ok: false } });
+    expectUnavailable(first);
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+
+    const second = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+      reconcileResult: { ok: true, active: false },
+    });
+    expect(second.reconcile).toHaveBeenCalledTimes(1);
+    expectBlocked(second);
+    expect(second.log).toHaveBeenCalledWith('entitlement.blocked', expect.objectContaining({
+      verified: 'revalidate', result: 'inactive',
+    }));
+  });
+
+  it('reconciles a missing-row follower after a missing-row reconcile failure', async () => {
+    const first = await run({ mode: 'on', onVerificationFailure: 'refuse', reconcileResult: { ok: false } });
+    expectUnavailable(first);
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+
+    const second = await run({
+      mode: 'on', onVerificationFailure: 'refuse', reconcileResult: { ok: true, active: true },
+    });
+    expectAllowed(second);
+    expect(second.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an invalid option before doing any verification', async () => {
+    const admin = fakeAdmin();
+    const read = vi.spyOn(admin, 'from');
+    await expect(run({ admin, onVerificationFailure: 'nope' })).rejects.toThrow(TypeError);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('records an allow-mode failure that a refuse-mode follower sees', async () => {
+    const failed = await run({ mode: 'on', admin: staleAdmin(), reconcileResult: { ok: false } });
+    expect(failed.reconcile).toHaveBeenCalledTimes(1);
+    expectAllowed(failed);
+    const follower = await run({ mode: 'on', admin: staleAdmin(), onVerificationFailure: 'refuse' });
+    expectUnavailable(follower);
+    expect(follower.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('allows a refuse-mode follower after a successful verification', async () => {
+    const first = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+      reconcileResult: { ok: true, active: true },
+    });
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+    expectAllowed(first);
+    const follower = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+    });
+    expectAllowed(follower);
+    expect(follower.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('does not let active cooldown state bypass an expired non-recent row', async () => {
+    const first = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+      reconcileResult: { ok: true, active: true },
+    });
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+    expectAllowed(first);
+    const write = vi.fn();
+    const second = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: fakeAdmin({ row: expiredRow(STALE_SYNC) }),
+      reconcileResult: { ok: true, active: false }, write,
+    });
+    expect(second.reconcile).toHaveBeenCalledTimes(1);
+    expectBlocked(second);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['refuse', 'allow'])('uses cached inactivity in refuse mode after a %s producer', async (producerMode) => {
+    const first = await run({
+      mode: 'on', onVerificationFailure: producerMode, admin: staleAdmin(),
+      reconcileResult: { ok: true, active: false },
+    });
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+    expectBlocked(first);
+
+    const write = vi.fn();
+    const enforced = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(), write,
+    });
+    expectBlocked(enforced);
+    expect(enforced.reconcile).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(enforced.log).toHaveBeenCalledExactlyOnceWith('entitlement.blocked', expect.objectContaining({
+      verified: 'revalidate', result: 'inactive',
+    }));
+
+    const shadow = await run({
+      mode: 'off', onVerificationFailure: 'refuse', admin: staleAdmin(), write,
+    });
+    expectAllowed(shadow);
+    expect(shadow.reconcile).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(shadow.log).toHaveBeenCalledExactlyOnceWith('entitlement.would_block', expect.objectContaining({
+      verified: 'revalidate', result: 'inactive',
+    }));
+
+    const legacy = await run({
+      mode: 'on', onVerificationFailure: 'allow', admin: staleAdmin(),
+    });
+    expectAllowed(legacy);
+    expect(legacy.reconcile).not.toHaveBeenCalled();
+    expect(legacy.log).not.toHaveBeenCalled();
+  });
+
+  async function fillCooldownWithOtherUsers() {
+    const admin = staleAdmin();
+    let verifications = 0;
+    const options = {
+      admin, endpoint: 'gemini', requestId: REQUEST_ID,
+      deps: {
+        env: { [ENFORCEMENT_ENV]: 'on' },
+        now: () => NOW,
+        reconcile: async () => {
+          verifications += 1;
+          return { ok: true, active: true };
+        },
+      },
+    };
+    for (let i = 1; i < REVALIDATE_COOLDOWN_MAX_ENTRIES; i += 1) {
+      await enforceEntitlement({ headers: VERSION_HEADERS }, fakeRes(), {
+        ...options, userId: 'fill-' + i,
+      });
+    }
+    expect(verifications).toBe(4999);
+  }
+
+  it('keeps all 5000 entries through completion and evicts at the next start', async () => {
+    const options = { mode: 'on', admin: staleAdmin(), reconcileResult: { ok: true, active: true } };
+    const first = await run(options);
+    expectAllowed(first);
+    expect(first.reconcile).toHaveBeenCalledTimes(1);
+    await fillCooldownWithOtherUsers();
+
+    const beforeEviction = await run(options);
+    expectAllowed(beforeEviction);
+    expect(beforeEviction.reconcile).not.toHaveBeenCalled();
+
+    const newUser = await run({ ...options, userId: 'new-user' });
+    expectAllowed(newUser);
+    expect(newUser.reconcile).toHaveBeenCalledTimes(1);
+
+    const afterEviction = await run(options);
+    expectAllowed(afterEviction);
+    expect(afterEviction.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a newer pending attempt when an evicted attempt finishes active', async () => {
+    function beginPendingAttempt() {
+      let signalStarted;
+      let release;
+      const started = new Promise((resolve) => { signalStarted = resolve; });
+      const pending = run({
+        mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(),
+        reconcileImpl: () => new Promise((resolve) => {
+          release = resolve;
+          signalStarted();
+        }),
+      });
+      return {
+        ready: Promise.race([started, pending]),
+        pending,
+        finish: () => release?.({ ok: true, active: true }),
+      };
+    }
+
+    const first = beginPendingAttempt();
+    let newer;
+    try {
+      await first.ready;
+      await fillCooldownWithOtherUsers();
+      const overflow = await run({
+        mode: 'on', admin: staleAdmin(), userId: 'overflow', reconcileResult: { ok: true, active: true },
+      });
+      expect(overflow.reconcile).toHaveBeenCalledTimes(1);
+
+      newer = beginPendingAttempt();
+      await newer.ready;
+      first.finish();
+      const oldOutcome = await first.pending;
+      expectAllowed(oldOutcome);
+      expect(oldOutcome.reconcile).toHaveBeenCalledTimes(1);
+
+      const follower = await run({ mode: 'on', admin: staleAdmin(), onVerificationFailure: 'refuse' });
+      expectUnavailable(follower);
+      expect(follower.reconcile).not.toHaveBeenCalled();
+    } finally {
+      first.finish();
+      newer?.finish();
+      await first.pending;
+      if (newer) await newer.pending;
+    }
+    const currentOutcome = await newer.pending;
+    expectAllowed(currentOutcome);
+    expect(currentOutcome.reconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a concurrent stale revalidation follower and calls reconcile once', async () => {
+    let release;
+    let started;
+    const startedPromise = new Promise((resolve) => { started = resolve; });
+    const reconcileImpl = vi.fn(() => {
+      started();
+      return new Promise((resolve) => { release = resolve; });
+    });
+    const first = run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(), reconcileImpl,
+    });
+    await Promise.race([startedPromise, first]);
+    expect(reconcileImpl).toHaveBeenCalledTimes(1);
+    const follower = await run({
+      mode: 'on', onVerificationFailure: 'refuse', admin: staleAdmin(), reconcileImpl,
+    });
+    expectUnavailable(follower);
+    expect(reconcileImpl).toHaveBeenCalledTimes(1);
+    release({ ok: true, active: true });
+    expectAllowed(await first);
   });
 });

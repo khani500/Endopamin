@@ -250,6 +250,17 @@ describe.each(endpoints)('$name entitlement gate', (endpoint) => {
     process.env.ENTITLEMENT_ENFORCEMENT = 'on';
     db.entitlementError = { message: 'boom' };
     const res = await call(endpoint);
+    if (endpoint.name === 'replace-plans') {
+      expect(res.statusCode).toBe(503);
+      expect(res.headers['retry-after']).toBe('30');
+      expect(res.body).toEqual({ code: 'entitlement_unavailable', requestId: endpoint.requestId() });
+      expect(endpoint.notReached()).toBe(true);
+      expect(reportError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'entitlement_gate_row_read_failed' }),
+        expect.objectContaining({ area: 'entitlement-gate', endpoint: endpoint.name, userId: 'u1' }),
+      );
+      return;
+    }
     expect(res.statusCode).toBe(200);
     expect(endpoint.reached()).toBe(true);
     expect(reportError).toHaveBeenCalledWith(
