@@ -66,7 +66,11 @@ BEGIN
   SELECT string_agg(step || ':' || action, ',' ORDER BY step COLLATE "C") INTO v
     FROM (SELECT DISTINCT ON (step) step, action FROM public.engine_a_migration_events
            ORDER BY step, id DESC) x;
-  IF v IS DISTINCT FROM 'M1:applied,M2:applied,M3:applied' THEN
+  IF coalesce(v IN ('M1:applied,M2:applied,M3:applied',
+                    'M1:applied,M2:applied,M3:applied,M4:dropped',
+                    'M1:applied,M2:applied,M3:applied,M4:dropped,M5:dropped',
+                    'M1:applied,M2:applied,M3:applied,M4:dropped,M6:dropped',
+                    'M1:applied,M2:applied,M3:applied,M4:dropped,M5:dropped,M6:dropped'), false) IS NOT TRUE THEN
     RAISE EXCEPTION 'precondition failed: latest ledger state is [%], expected M1-M3 applied and M4/M5 not applied', v;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM public.engine_a_control WHERE id = 1 AND state = 'off' AND NOT admission_enabled) THEN

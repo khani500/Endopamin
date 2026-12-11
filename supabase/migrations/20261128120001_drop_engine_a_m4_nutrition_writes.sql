@@ -43,7 +43,9 @@ DECLARE
   v       text;
 BEGIN
   IF coalesce(v_state IN ('M1:applied,M2:applied,M3:applied,M4:applied',
-                          'M1:applied,M2:applied,M3:applied,M4:applied,M5:dropped'), false) IS NOT TRUE
+                          'M1:applied,M2:applied,M3:applied,M4:applied,M5:dropped',
+                          'M1:applied,M2:applied,M3:applied,M4:applied,M6:dropped',
+                          'M1:applied,M2:applied,M3:applied,M4:applied,M5:dropped,M6:dropped'), false) IS NOT TRUE
      OR (SELECT e.evidence -> 'catalog_before' FROM public.engine_a_migration_events e WHERE e.step = 'M4' ORDER BY e.id DESC LIMIT 1) IS NULL OR (SELECT e.evidence -> 'catalog_before_profiles' FROM public.engine_a_migration_events e WHERE e.step = 'M4' ORDER BY e.id DESC LIMIT 1) IS NULL
      OR jsonb_typeof((SELECT e.evidence -> 'catalog_before' FROM public.engine_a_migration_events e WHERE e.step = 'M4' ORDER BY e.id DESC LIMIT 1) -> 'acl') IS DISTINCT FROM 'array'
      OR jsonb_typeof((SELECT e.evidence -> 'catalog_before_profiles' FROM public.engine_a_migration_events e WHERE e.step = 'M4' ORDER BY e.id DESC LIMIT 1) -> 'acl') IS DISTINCT FROM 'array' THEN

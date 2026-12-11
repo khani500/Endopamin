@@ -52,7 +52,7 @@ DECLARE
   base jsonb;
   r record;
   st jsonb;
-  steps text[] := ARRAY['M1','M2','M3','M4','M5'];
+  steps text[] := ARRAY['M1','M2','M3','M4','M6','M5'];
   i integer;
   cur text;
   prev text;
@@ -83,7 +83,7 @@ BEGIN
     i := array_position(steps, r.step);
     cur  := st ->> r.step;
     prev := st ->> steps[i - 1];
-    nxt  := CASE WHEN i < 5 THEN st ->> steps[i + 1] END;
+    nxt  := CASE WHEN i < array_length(steps, 1) THEN st ->> steps[i + 1] END;
     IF r.action = 'applied' THEN
       IF cur IS NOT DISTINCT FROM 'applied' OR prev IS DISTINCT FROM 'applied' THEN
         RAISE EXCEPTION 'rollback refused: ledger row % applies % out of order', r.id, r.step;
