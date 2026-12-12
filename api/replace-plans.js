@@ -81,6 +81,10 @@ const ISO_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$
 // read with the profile it generated the plan from. The RPC compares it with
 // the current value and never stores it; the plan stores the value it reads.
 const SAFETY_FINGERPRINT_RE = /^v1:[0-9a-f]{64}$/;
+const PLANNING_REVISION_RE = /^v[0-9]+:[0-9a-f]{64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const DECISION_BODY_KEYS = ['planningRevision', 'expectedActivePlanId', 'expectedActiveRevision'];
+const DECISION_OPERATIONS = new Set([...PLAN_OPERATIONS, 'setup_change']);
 
 // First versioned-client signal only. Absence keeps current behavior.
 // S1 does not switch validation on this value.
@@ -295,7 +299,7 @@ function validateNutritionPlan(plan) {
 }
 
 // Exported for tests. Pure: no I/O, no clock of its own.
-export function validatePlanRequest(body, now = new Date()) {
+export function validatePlanRequest(body, now = new Date(), decision = false) {
   if (!isPlainObject(body)) return badRequest('body', 'Must be a JSON object');
 
   for (const key of FORBIDDEN_OWNER_KEYS) {
@@ -305,7 +309,31 @@ export function validatePlanRequest(body, now = new Date()) {
   }
 
   for (const key of Object.keys(body)) {
-    if (!ALLOWED_TOP_LEVEL.has(key)) return badRequest(key, 'Unknown field');
+    if (!ALLOWED_TOP_LEVEL.has(key) && !(decision && DECISION_BODY_KEYS.includes(key))) {
+      return badRequest(key, 'Unknown field');
+    }
+  }
+
+  if (decision) {
+    const missing = DECISION_BODY_KEYS.find((key) => !Object.hasOwn(body, key));
+    if (missing) return badRequest(missing, 'Required field');
+    const nonfinite = Object.keys(body).find((key) => !finiteNumbers(body[key]));
+    if (nonfinite) return badRequest(nonfinite, 'Non-finite number', 'invalid_body');
+
+    if (!matches(body.planningRevision, PLANNING_REVISION_RE)) {
+      return badRequest('planningRevision', 'Invalid planning revision');
+    }
+    if (body.expectedActivePlanId !== null && !matches(body.expectedActivePlanId, UUID_RE)) {
+      return badRequest('expectedActivePlanId', 'Must be an RFC 4122 UUID or null');
+    }
+    const revision = body.expectedActiveRevision;
+    if (revision !== null && (body.expectedActivePlanId === null
+      || !exactKeys(revision, ['contentRevision', 'scheduleRevision'])
+      || !matches(revision.contentRevision, SHA256_RE)
+      || !Number.isInteger(revision.scheduleRevision)
+      || revision.scheduleRevision < 1 || revision.scheduleRevision > 2147483647)) {
+      return badRequest('expectedActiveRevision', 'Invalid active plan revision');
+    }
   }
 
   if (!UUID_RE.test(String(body.clientAttemptId ?? ''))) {
@@ -359,8 +387,9 @@ export function validatePlanRequest(body, now = new Date()) {
   }
 
   // Required on fresh saves and replays. Validate intent before the token.
-  if (typeof body.operation !== 'string' || !PLAN_OPERATIONS.has(body.operation)) {
-    return badRequest('operation', `Must be one of: ${[...PLAN_OPERATIONS].join(', ')}`, 'invalid_operation');
+  const operations = decision ? DECISION_OPERATIONS : PLAN_OPERATIONS;
+  if (typeof body.operation !== 'string' || !operations.has(body.operation)) {
+    return badRequest('operation', `Must be one of: ${[...operations].join(', ')}`, 'invalid_operation');
   }
   const operation = body.operation;
 
@@ -679,14 +708,16 @@ function clientTags(req) {
 
 // The one response path for every structure / days_per_week 422. Logs the
 // rule and field path only: no user id, exercise names, or plan content.
-async function sendStructureRejection(req, res, requestId, error) {
+async function sendStructureRejection(req, res, requestId, error, decision = false) {
   const { platform, appVersion } = clientTags(req);
   console.warn(STRUCTURE_REJECTED_EVENT, {
     requestId, code: error.code, reason: error.reason, field: error.field, platform, appVersion,
   });
-  await reportMessage(STRUCTURE_REJECTED_EVENT, 'warning', {
+  const telemetry = reportMessage(STRUCTURE_REJECTED_EVENT, 'warning', {
     code: error.code, reason: error.reason, platform, appVersion,
   });
+  if (decision) void telemetry.catch(() => {});
+  else await telemetry;
 
   if (error.code === DAYS_PER_WEEK_UNAVAILABLE) {
     return res.status(error.status).json({
@@ -727,7 +758,586 @@ async function attemptAlreadySaved(admin, { userId, attemptId, requestId }) {
   }
 }
 
+const CURRENT_RPC = {
+  args: 'engine_a_attempt_args_get',
+  record: 'engine_a_record_current_decision',
+  claim: 'engine_a_claim_execution',
+  status: 'engine_a_attempt_status',
+  save: 'replace_user_plans_atomic',
+};
+const CURRENT_ARGS_KEYS = [
+  'p_operation', 'p_workout_coach_id', 'p_workout_plan_type',
+  'p_workout_week_start', 'p_workout_week_number', 'p_workout_activate_on',
+  'p_workout_plan_data', 'p_nutrition_plan_data', 'p_expected_safety_fingerprint',
+];
+const CURRENT_RECEIPT_KEYS = [
+  'attemptId', 'workoutPlanId', 'nutritionPlanId', 'contentRevision', 'scheduleRevision',
+];
+const CURRENT_ROW_KEYS = [
+  'workout_plan_id', 'nutrition_plan_id', 'replayed', 'outcome_code', 'outcome_detail',
+];
+const CURRENT_OUTCOMES = {
+  OPERATION_REFUSED: mapRpcError('45415'),
+  OPERATION_NOT_SUPPORTED: mapRpcError('45415'),
+  STALE_FINGERPRINT: mapRpcError('45413'),
+  STALE_PROFILE: { status: 409, code: 'plan_inputs_changed', error: 'Your plan inputs changed' },
+  STALE_ACTIVE_PLAN: { status: 409, code: 'plan_inputs_changed', error: 'Your plan inputs changed' },
+  STALE_ENTITLEMENT: { status: 409, code: 'entitlement_changed', error: 'Your entitlement changed' },
+  SUBSCRIPTION_REQUIRED: { status: 402, code: 'subscription_required', error: 'An active subscription is required.' },
+  ROUTE_DECISION_REQUIRED: { status: 409, code: 'route_decision_required', error: 'A new route decision is required' },
+  RELEASE_MISMATCH: { status: 409, code: 'route_decision_required', error: 'A new route decision is required' },
+  ATTEMPT_CONFLICT: { ...mapRpcError('45409'), code: 'ATTEMPT_CONFLICT' },
+  NUTRITION_INVALID: { status: 400, code: 'invalid_nutrition', error: 'Nutrition plan is invalid' },
+  DEADLINE_EXCEEDED: { status: 503, code: 'retry_later', error: 'Please try again later' },
+  IN_PROGRESS: { status: 409, code: 'in_progress', error: 'Plan save is in progress' },
+};
+const CURRENT_RECORD_REFUSALS = [
+  'ATTEMPT_CONFLICT', 'ROUTE_DECISION_REQUIRED', 'SUBSCRIPTION_REQUIRED', 'STALE_ENTITLEMENT',
+];
+const CURRENT_STALE_CODES = ['STALE_PROFILE', 'STALE_FINGERPRINT', 'STALE_ACTIVE_PLAN'];
+const CURRENT_TIMESTAMP = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const RESPONSE_BUDGET_MS = 26000;
+const RESPONSE_RESERVE_MS = 1000;
+const REQUIRED_REPORT_MAX_MS = 2000;
+const REQUIRED_REPORT_DEADLINE_MS = 28500;
+const CURRENT_RPC_TIMEOUT_MS = 2500;
+const CURRENT_STATUS_TIMEOUT_MS = 3000;
+const CURRENT_SAVE_TIMEOUT_MS = 8000;
+const TIMED_OUT = Symbol('current RPC timeout');
+const LOST_CALL = Symbol('current RPC transport loss');
+
+function matches(value, pattern) {
+  return typeof value === 'string' && pattern.exec(value)?.[0] === value;
+}
+
+function exactKeys(value, keys) {
+  return isPlainObject(value) && Object.keys(value).length === keys.length
+    && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function finiteNumbers(value) {
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === 'number' && !Number.isFinite(item)) return false;
+    if (item !== null && typeof item === 'object') {
+      for (const child of Object.values(item)) pending.push(child);
+    }
+  }
+  return true;
+}
+
+function normalizeJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function canonicalJson(value) {
+  const parts = [];
+  const stack = [{ value }];
+  while (stack.length > 0) {
+    const next = stack.pop();
+    if (typeof next === 'string') {
+      parts.push(next);
+      continue;
+    }
+
+    const current = next.value;
+    if (Array.isArray(current)) {
+      parts.push('[');
+      stack.push(']');
+      for (let index = current.length - 1; index >= 0; index -= 1) {
+        stack.push({ value: current[index] });
+        if (index > 0) stack.push(',');
+      }
+    } else if (current !== null && typeof current === 'object') {
+      parts.push('{');
+      stack.push('}');
+      const keys = Object.keys(current).sort();
+      for (let index = keys.length - 1; index >= 0; index -= 1) {
+        const key = keys[index];
+        stack.push({ value: current[key] }, JSON.stringify(key) + ':');
+        if (index > 0) stack.push(',');
+      }
+    } else {
+      const serialized = JSON.stringify(current);
+      if (serialized === undefined) throw new TypeError('Digest input is not JSON');
+      parts.push(serialized);
+    }
+  }
+  return parts.join('');
+}
+
+export function decisionClientDigest(normalizedBody) {
+  return crypto.createHash('sha256').update(canonicalJson(normalizedBody), 'utf8').digest('hex');
+}
+
+function canonicalEqual(left, right) {
+  try {
+    return finiteNumbers(left) && canonicalJson(left) === canonicalJson(right);
+  } catch {
+    return false;
+  }
+}
+
+function timestamp(value) {
+  if (!matches(value, CURRENT_TIMESTAMP) || !Number.isFinite(Date.parse(value))) return false;
+  // Round trip the local fields separately, before applying any UTC offset.
+  const fields = value.slice(0, 19);
+  const local = new Date(fields + 'Z');
+  return Number.isFinite(local.getTime()) && local.toISOString().slice(0, 19) === fields;
+}
+
+function timestampMicros(value) {
+  const fraction = /\.(\d+)/.exec(value)?.[1] ?? '';
+  return Date.parse(value) * 1000 + Number(fraction.padEnd(6, '0').slice(3));
+}
+
+function sameUuid(left, right) {
+  return matches(left, UUID_RE) && matches(right, UUID_RE) && left.toLowerCase() === right.toLowerCase();
+}
+
+function currentBodyArgs(input) {
+  return {
+    p_operation: input.operation,
+    p_workout_coach_id: input.coachId,
+    p_workout_plan_type: input.planType,
+    p_workout_week_start: input.weekStart,
+    p_workout_week_number: input.weekNumber,
+    p_workout_activate_on: input.activateOn,
+    p_nutrition_plan_data: normalizeJson(input.nutritionPlan),
+    p_expected_safety_fingerprint: input.expectedSafetyFingerprint,
+  };
+}
+
+function validStoredEnvelope(value) {
+  if (!exactKeys(value, ['outcome', 'args', 'argsSha256', 'requestDigest', 'clientDigest', 'executionsUsed'])
+    || value.outcome !== 'found' || !exactKeys(value.args, CURRENT_ARGS_KEYS)
+    || !matches(value.argsSha256, SHA256_RE) || !matches(value.requestDigest, SHA256_RE)
+    || !matches(value.clientDigest, SHA256_RE) || ![0, 1, 2].includes(value.executionsUsed)) return false;
+  const args = value.args;
+  const plan = args.p_workout_plan_data;
+  const nutrition = args.p_nutrition_plan_data;
+  return DECISION_OPERATIONS.has(args.p_operation) && COACH_IDS.has(args.p_workout_coach_id)
+    && PLAN_TYPES.has(args.p_workout_plan_type) && parseIsoDate(args.p_workout_week_start) !== null
+    && Number.isInteger(args.p_workout_week_number)
+    && args.p_workout_week_number >= WEEK_NUMBER_MIN && args.p_workout_week_number <= WEEK_NUMBER_MAX
+    && (args.p_workout_activate_on === null || parseIsoDate(args.p_workout_activate_on) !== null)
+    && matches(args.p_expected_safety_fingerprint, SAFETY_FINGERPRINT_RE)
+    && (nutrition === null || (!validateNutritionPlan(nutrition).error && finiteNumbers(nutrition)))
+    && (exactKeys(plan, ['coachId', 'days', 'gender'])
+      || (exactKeys(plan, ['coachId', 'days', 'gender', 'sessionDuration'])
+        && STAMPED_SESSION_DURATIONS.has(plan.sessionDuration)))
+    && GENDERS.has(plan.gender) && plan.coachId === args.p_workout_coach_id
+    && Array.isArray(plan.days) && plan.days.length === DAYS_PER_PLAN && finiteNumbers(plan.days);
+}
+
+function replayArgsMatch(args, bodyArgs, workoutDays) {
+  return Object.entries(bodyArgs).every(([key, value]) => canonicalEqual(args[key], value))
+    && canonicalEqual(args.p_workout_plan_data.days, workoutDays);
+}
+
+function validCurrentReceipt(value, attemptId, hasNutrition) {
+  return exactKeys(value, CURRENT_RECEIPT_KEYS) && sameUuid(value.attemptId, attemptId)
+    && matches(value.workoutPlanId, UUID_RE)
+    && (hasNutrition ? matches(value.nutritionPlanId, UUID_RE) : value.nutritionPlanId === null)
+    && value.contentRevision === null && value.scheduleRevision === null;
+}
+
+function validTerminalState(state, code) {
+  if (state === 'committed' || state === 'in_progress_unknown') return code === null;
+  if (state === 'expired') return code === 'DEADLINE_EXCEEDED';
+  return state === 'refused' && typeof code === 'string' && Object.hasOwn(CURRENT_OUTCOMES, code)
+    && code !== 'DEADLINE_EXCEEDED' && code !== 'IN_PROGRESS';
+}
+
+function validCurrentStatus(value, attemptId, hasNutrition) {
+  switch (value?.outcome) {
+    case 'drained':
+    case 'in_progress':
+      return exactKeys(value, ['outcome']);
+    case 'saved':
+      return exactKeys(value, ['outcome', 'route', 'replayed', 'receipt']) && value.route === 'current'
+        && value.replayed === true && validCurrentReceipt(value.receipt, attemptId, hasNutrition);
+    case 'admitted':
+      return exactKeys(value, ['outcome', 'route', 'deadlineAt']) && value.route === 'current'
+        && timestamp(value.deadlineAt);
+    case 'refused':
+      if (exactKeys(value, ['outcome', 'code'])) {
+        return ['ATTEMPT_CONFLICT', 'SUBSCRIPTION_REQUIRED'].includes(value.code);
+      }
+      return exactKeys(value, ['outcome', 'state', 'code', 'keptPlan', 'nextStep'])
+        && ['refused', 'expired'].includes(value.state) && validTerminalState(value.state, value.code)
+        && typeof value.keptPlan === 'boolean'
+        && value.nextStep === (value.keptPlan ? 'none'
+          : CURRENT_STALE_CODES.includes(value.code) ? 'edit_setup' : 'try_later');
+    default:
+      return false;
+  }
+}
+
+function terminalStatusAgrees(claim, status) {
+  if (claim.state === 'committed') {
+    return status.outcome === 'saved' || (status.outcome === 'refused' && status.state === undefined
+      && status.code === 'SUBSCRIPTION_REQUIRED');
+  }
+  if (claim.state === 'in_progress_unknown') return status.outcome === 'in_progress';
+  return status.outcome === 'refused' && status.state === claim.state && status.code === claim.code;
+}
+
+async function withAbort(timeoutMs, invoke) {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve(TIMED_OUT);
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([invoke(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isFetchLoss(result) {
+  const { error } = result;
+  return result.status === 0 && result.data === null
+    && (!Object.hasOwn(result, 'success') || result.success === false)
+    && exactKeys(error, ['message', 'details', 'hint', 'code']) && error.code === ''
+    && typeof error.details === 'string' && typeof error.hint === 'string'
+    && matches(error.message, /^(TypeError|AbortError|FetchError): [\s\S]*$/);
+}
+
+function isThrownLoss(error) {
+  return error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
+}
+
+function lookupOutcome(value) {
+  if (['none', 'drained', 'in_progress'].includes(value?.outcome) && exactKeys(value, ['outcome'])) {
+    return value.outcome;
+  }
+  if (exactKeys(value, ['outcome', 'code']) && value.outcome === 'refused' && value.code === 'ATTEMPT_CONFLICT') {
+    return 'conflict';
+  }
+  return null;
+}
+
+async function handleCurrentDecision({ req, res, requestId, admin, userId, validated, now, startedAt, deps }) {
+  const input = validated.value;
+  const attemptId = input.clientAttemptId;
+  const body = req.body;
+  const remaining = () => startedAt + RESPONSE_BUDGET_MS - now();
+  const budgeted = (timeout) => Math.min(timeout, remaining() - RESPONSE_RESERVE_MS);
+  const saveFits = () => remaining() >= CURRENT_SAVE_TIMEOUT_MS + CURRENT_STATUS_TIMEOUT_MS + RESPONSE_RESERVE_MS;
+
+  async function reportRequired(stage, error) {
+    const report = deps.reportError ?? reportError;
+    const delivery = Promise.resolve().then(() => report(error, { endpoint: 'replace-plans', stage, requestId }))
+      .catch(() => {});
+    const wait = Math.min(REQUIRED_REPORT_MAX_MS, startedAt + REQUIRED_REPORT_DEADLINE_MS - now());
+    if (wait <= 0) return;
+    let timer;
+    try {
+      await Promise.race([delivery, new Promise((resolve) => { timer = setTimeout(resolve, wait); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function internalError(stage) {
+    await reportRequired(stage, new Error('Invalid current plan RPC response'));
+    return res.status(500).json({ error: 'Internal server error', code: 'internal_error', requestId });
+  }
+
+  function refused(code, detail) {
+    const mapped = detail ? mapRpcError({ code: '45414', details: detail }) : CURRENT_OUTCOMES[code];
+    const { status, ...payload } = mapped;
+    if (status === 503) res.setHeader('Retry-After', '30');
+    return res.status(status).json({ ...payload, requestId });
+  }
+
+  function sqlError(name, error) {
+    if (typeof error?.code !== 'string' || error.code.length === 0 || typeof error.message !== 'string') {
+      return internalError(name);
+    }
+    if (error.code === '45417' && error.message === 'engine_a_control_missing'
+      && (name === CURRENT_RPC.record || name === CURRENT_RPC.save)) return refused('DEADLINE_EXCEEDED');
+    if (error.code === '45417' && error.message === 'plan_route_decision_required') {
+      return refused('ROUTE_DECISION_REQUIRED');
+    }
+    if (error.code === '45404' && error.message === 'plan_owner_not_found') {
+      const { status, error: message } = mapRpcError(error);
+      return res.status(status).json({ error: message, code: error.code, requestId });
+    }
+    return internalError(name);
+  }
+
+  async function rpc(name, args) {
+    const ownTimeout = name === CURRENT_RPC.save ? CURRENT_SAVE_TIMEOUT_MS
+      : name === CURRENT_RPC.status ? CURRENT_STATUS_TIMEOUT_MS : CURRENT_RPC_TIMEOUT_MS;
+    const timeout = budgeted(ownTimeout);
+    if (timeout <= 0) return { value: LOST_CALL };
+    try {
+      const result = await withAbort(timeout, (signal) => admin.rpc(name, args).abortSignal(signal));
+      if (result === TIMED_OUT) return { value: LOST_CALL };
+      if (!isPlainObject(result) || !Object.hasOwn(result, 'data') || !Object.hasOwn(result, 'error')) {
+        return { response: await internalError(name) };
+      }
+      if (isFetchLoss(result)) return { value: LOST_CALL };
+
+      const success = result.error === null;
+      const minimumStatus = success ? 200 : 300;
+      const maximumStatus = success ? 299 : 599;
+      if ((Object.hasOwn(result, 'success') && result.success !== success)
+        || (Object.hasOwn(result, 'status') && (!Number.isInteger(result.status)
+          || result.status < minimumStatus || result.status > maximumStatus))
+        || (!success && result.data !== null)) {
+        return { response: await internalError(name) };
+      }
+      if (!success) return { response: await sqlError(name, result.error) };
+      return { value: result.data };
+    } catch (error) {
+      if (isThrownLoss(error)) return { value: LOST_CALL };
+      return { response: await sqlError(name, error) };
+    }
+  }
+
+  function noValue(value, { none = false, inProgress = false } = {}) {
+    switch (lookupOutcome(value)) {
+      case 'none': return none ? null : undefined;
+      case 'drained': return refused('ROUTE_DECISION_REQUIRED');
+      case 'conflict': return refused('ATTEMPT_CONFLICT');
+      case 'in_progress': return inProgress ? refused('IN_PROGRESS') : undefined;
+      default: return undefined;
+    }
+  }
+
+  function saved(receipt, replayed) {
+    const { workoutPlanId, nutritionPlanId } = receipt;
+    const planSchemaVersion = schemaVersionMarker(validated.planSchemaVersion);
+    const operation = operationMarker(input.operation);
+    console.info('replace-plans ok', { requestId, userId, attemptId, planSchemaVersion, operation });
+    void reportMessage(PLAN_SAVE_OK_EVENT, 'info', { planSchemaVersion, operation }, { requestId }).catch(() => {});
+    return res.status(200).json({ workoutPlanId, nutritionPlanId, replayed });
+  }
+
+  let clientDigest;
+  let bodyArgs;
+  let workoutDays;
+  try {
+    clientDigest = decisionClientDigest(normalizeJson(body));
+    bodyArgs = currentBodyArgs(input);
+    workoutDays = normalizeJson(input.workoutPlan.days);
+  } catch {
+    return res.status(400).json({ code: 'invalid_body', field: 'body', requestId });
+  }
+  logUnknownExerciseKeys(requestId, validated.unknownExerciseKeys, validated.planSchemaVersion);
+  void reportUnknownExerciseKeys(validated.unknownExerciseKeys, validated.planSchemaVersion).catch(() => {});
+  const key = { p_user_id: userId, p_attempt_id: attemptId, p_route: 'current' };
+  const hasNutrition = bodyArgs.p_nutrition_plan_data !== null;
+
+  async function status(identity) {
+    const result = await rpc(CURRENT_RPC.status, identity);
+    if ('response' in result) return result;
+    if (result.value === LOST_CALL) return { response: refused('IN_PROGRESS') };
+    if (!validCurrentStatus(result.value, attemptId, hasNutrition)) {
+      return { response: await internalError(CURRENT_RPC.status) };
+    }
+    return result;
+  }
+
+  function statusOutcome(value) {
+    switch (value.outcome) {
+      case 'saved': return saved(value.receipt, true);
+      case 'drained': return refused('ROUTE_DECISION_REQUIRED');
+      case 'in_progress': return refused('IN_PROGRESS');
+      case 'refused': return refused(value.code);
+      default: return internalError(CURRENT_RPC.status);
+    }
+  }
+
+  async function execute(digest, { deadlineAt, freshArgs, replayedArgs }) {
+    const identity = { ...key, p_digest: digest };
+    const token = crypto.randomUUID();
+    const previousExecutions = replayedArgs?.executionsUsed ?? 0;
+    let first;
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (!saveFits()) return refused(pass === 0 ? 'DEADLINE_EXCEEDED' : 'IN_PROGRESS');
+      const result = await rpc(CURRENT_RPC.claim, { ...identity, p_lease_token: token });
+      if ('response' in result) return result.response;
+      const claim = result.value;
+      if (claim === LOST_CALL) return refused('DEADLINE_EXCEEDED');
+      const stopped = noValue(claim, { inProgress: true });
+      if (stopped !== undefined) return stopped;
+      if (claim?.outcome === 'terminal') {
+        if (!exactKeys(claim, ['outcome', 'state', 'code']) || !validTerminalState(claim.state, claim.code)) {
+          return internalError(CURRENT_RPC.claim);
+        }
+        const confirmation = await status(identity);
+        if ('response' in confirmation) return confirmation.response;
+        if (confirmation.value.outcome !== 'drained' && !terminalStatusAgrees(claim, confirmation.value)) {
+          return internalError(CURRENT_RPC.status);
+        }
+        return statusOutcome(confirmation.value);
+      }
+      if (!exactKeys(claim, ['outcome', 'leaseToken', 'execution', 'leaseUntil']) || claim.outcome !== 'claimed'
+        || claim.leaseToken !== token || ![1, 2].includes(claim.execution)
+        || (pass === 0 && claim.execution <= previousExecutions) || (pass === 1 && claim.execution !== 2)
+        || !timestamp(claim.leaseUntil) || (deadlineAt && timestampMicros(claim.leaseUntil) > timestampMicros(deadlineAt))) {
+        return internalError(CURRENT_RPC.claim);
+      }
+
+      const fetched = await rpc(CURRENT_RPC.args, key);
+      if ('response' in fetched) return fetched.response;
+      const stored = fetched.value;
+      if (stored === LOST_CALL) return refused('IN_PROGRESS');
+      const unavailable = noValue(stored);
+      if (unavailable !== undefined) return unavailable;
+      if (!validStoredEnvelope(stored) || stored.clientDigest !== clientDigest || stored.requestDigest !== digest
+        || stored.executionsUsed !== claim.execution
+        || (freshArgs ? !canonicalEqual(stored.args, freshArgs) : !replayArgsMatch(stored.args, bodyArgs, workoutDays))
+        || (replayedArgs && (replayedArgs.argsSha256 !== stored.argsSha256
+          || !canonicalEqual(replayedArgs.args, stored.args)))
+        || (first && (first.argsSha256 !== stored.argsSha256 || !canonicalEqual(first.args, stored.args)))) {
+        return internalError(CURRENT_RPC.args);
+      }
+      first = stored;
+      if (!saveFits()) return refused(pass === 0 ? 'DEADLINE_EXCEEDED' : 'IN_PROGRESS');
+      const write = await rpc(CURRENT_RPC.save, {
+        p_user_id: userId, p_client_attempt_id: attemptId, p_route_decision_id: attemptId, ...stored.args,
+      });
+      if ('response' in write) return write.response;
+      if (write.value === LOST_CALL) {
+        const recovery = await status(identity);
+        if ('response' in recovery) return recovery.response;
+        const value = recovery.value;
+        if (value.outcome !== 'admitted') return statusOutcome(value);
+        if ((deadlineAt && timestampMicros(deadlineAt) !== timestampMicros(value.deadlineAt))
+          || timestampMicros(claim.leaseUntil) > timestampMicros(value.deadlineAt)) {
+          return internalError(CURRENT_RPC.status);
+        }
+        if (pass === 1 || claim.execution === 2) return refused('DEADLINE_EXCEEDED');
+        if (now() > Date.parse(value.deadlineAt)) return refused('IN_PROGRESS');
+        deadlineAt = value.deadlineAt;
+        continue;
+      }
+      if (!Array.isArray(write.value) || write.value.length !== 1 || !exactKeys(write.value[0], CURRENT_ROW_KEYS)) {
+        return internalError(CURRENT_RPC.save);
+      }
+      const row = write.value[0];
+      if (row.outcome_code !== null) {
+        if (row.workout_plan_id !== null || row.nutrition_plan_id !== null || row.replayed !== false
+          || typeof row.outcome_code !== 'string' || !Object.hasOwn(CURRENT_OUTCOMES, row.outcome_code)
+          || (row.outcome_detail !== null
+            && (row.outcome_code !== 'OPERATION_REFUSED' || !parseNextAvailableAt(row.outcome_detail)))) {
+          return internalError(CURRENT_RPC.save);
+        }
+        return refused(row.outcome_code, row.outcome_detail);
+      }
+      if (row.outcome_detail !== null || typeof row.replayed !== 'boolean' || !matches(row.workout_plan_id, UUID_RE)
+        || (hasNutrition ? !matches(row.nutrition_plan_id, UUID_RE) : row.nutrition_plan_id !== null)) {
+        return internalError(CURRENT_RPC.save);
+      }
+      const confirmation = await status(identity);
+      if ('response' in confirmation) return confirmation.response;
+      const value = confirmation.value;
+      if (value.outcome === 'drained' || (value.outcome === 'refused'
+        && value.state === undefined && value.code === 'SUBSCRIPTION_REQUIRED')) return statusOutcome(value);
+      if (value.outcome !== 'saved' || value.receipt.workoutPlanId !== row.workout_plan_id
+        || value.receipt.nutritionPlanId !== row.nutrition_plan_id) return internalError(CURRENT_RPC.status);
+      return saved(value.receipt, row.replayed);
+    }
+    return refused('DEADLINE_EXCEEDED');
+  }
+
+  const lookup = await rpc(CURRENT_RPC.args, key);
+  if ('response' in lookup) return lookup.response;
+  const previous = lookup.value;
+  if (previous === LOST_CALL) return refused('DEADLINE_EXCEEDED');
+  if (validStoredEnvelope(previous)) {
+    if (previous.clientDigest !== clientDigest) return refused('ATTEMPT_CONFLICT');
+    if (!replayArgsMatch(previous.args, bodyArgs, workoutDays)) return internalError(CURRENT_RPC.args);
+    return execute(previous.requestDigest, { replayedArgs: previous });
+  }
+  const fresh = noValue(previous, { none: true });
+  if (fresh !== null) return fresh ?? internalError(CURRENT_RPC.args);
+
+  let profile;
+  let profileErr;
+  try {
+    const timeout = budgeted(CURRENT_RPC_TIMEOUT_MS);
+    const result = timeout > 0 ? await withAbort(timeout, (signal) => admin.from('profiles')
+      .select('gender, age, days_per_week, session_duration, planning_revision')
+      .eq('id', userId).abortSignal(signal).maybeSingle()) : TIMED_OUT;
+    if (result === TIMED_OUT) profileErr = new Error('Current profiles read timed out');
+    else ({ data: profile, error: profileErr } = result);
+  } catch (error) {
+    profileErr = error;
+  }
+  if (profileErr) {
+    console.error('replace-plans profile read failed', {
+      requestId, userId, code: profileErr.code, message: profileErr.message, details: profileErr.details, hint: profileErr.hint,
+    });
+    await reportRequired('profile-lookup', profileErr);
+    return res.status(500).json({ error: 'Could not read profile', requestId });
+  }
+  if (profile?.planning_revision !== body.planningRevision) return refused('STALE_PROFILE');
+
+  const gender = String(profile.gender || '').toLowerCase();
+  if (!GENDERS.has(gender)) {
+    console.warn('replace-plans gender missing', { requestId, userId });
+    return res.status(422).json({
+      error: 'Profile gender is not set; complete your profile before generating a plan', requestId,
+    });
+  }
+  const ageStatus = classifyStoredAge(profile.age);
+  if (ageStatus !== 'ok') {
+    return res.status(422).json({
+      error: 'Profile validation failed', code: 'age_ineligible', requestId, fields: { age: ageStatus },
+    });
+  }
+  const countError = checkDaysPerWeek(profile.days_per_week, validated.trainingDays);
+  if (countError) return sendStructureRejection(req, res, requestId, countError.error, true);
+
+  const freshArgs = {
+    ...bodyArgs,
+    p_workout_plan_data: {
+      coachId: input.coachId, days: workoutDays, gender,
+      ...(STAMPED_SESSION_DURATIONS.has(profile.session_duration) ? { sessionDuration: profile.session_duration } : {}),
+    },
+  };
+  const recordArgs = {
+    p_user_id: userId, p_attempt_id: attemptId, ...freshArgs,
+    p_planning_revision: body.planningRevision,
+    p_expected_no_active_plan: body.expectedActivePlanId === null,
+    p_expected_plan_id: body.expectedActivePlanId,
+    p_expected_content_revision: body.expectedActiveRevision?.contentRevision ?? null,
+    p_expected_schedule_revision: body.expectedActiveRevision?.scheduleRevision ?? null,
+    p_client_digest: clientDigest,
+  };
+  // A lost record response may have committed. Repeat the identical record once.
+  let recorded = await rpc(CURRENT_RPC.record, recordArgs);
+  if (recorded.value === LOST_CALL) recorded = await rpc(CURRENT_RPC.record, recordArgs);
+  if ('response' in recorded) return recorded.response;
+  const decision = recorded.value;
+  if (decision === LOST_CALL) return refused('DEADLINE_EXCEEDED');
+  if (decision?.outcome === 'refused' && CURRENT_RECORD_REFUSALS.includes(decision.code)
+    && (exactKeys(decision, ['outcome', 'code']) || (decision.code === 'ROUTE_DECISION_REQUIRED'
+      && exactKeys(decision, ['outcome', 'code', 'stale']) && CURRENT_STALE_CODES.includes(decision.stale)))) {
+    return refused(decision.code);
+  }
+  if (decision?.outcome === 'drained' && exactKeys(decision, ['outcome'])) return refused('ROUTE_DECISION_REQUIRED');
+  if (!exactKeys(decision, ['outcome', 'repeated', 'requestDigest', 'deadlineAt']) || decision.outcome !== 'recorded'
+    || typeof decision.repeated !== 'boolean' || !matches(decision.requestDigest, SHA256_RE)
+    || !timestamp(decision.deadlineAt)) return internalError(CURRENT_RPC.record);
+
+  return execute(decision.requestDigest, { deadlineAt: decision.deadlineAt, freshArgs });
+}
+
 export async function handleRequest(req, res, requestId, deps = {}) {
+  const now = deps.now ?? Date.now;
+  const startedAt = deps.startedAt ?? now();
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed', requestId });
   }
@@ -763,9 +1373,15 @@ export async function handleRequest(req, res, requestId, deps = {}) {
     admin, userId, endpoint: 'replace-plans', requestId, onVerificationFailure: 'refuse',
   })) return;
 
-  const validated = validatePlanRequest(req.body);
+  const decision = isPlainObject(req.body) && Object.hasOwn(req.body, 'planningRevision');
+  const validated = decision
+    ? validatePlanRequest(req.body, new Date(now()), true)
+    : validatePlanRequest(req.body);
+  if (decision && validated.error?.code === 'invalid_body') {
+    return res.status(400).json({ code: 'invalid_body', field: validated.error.field });
+  }
   if (validated.error?.code === PLAN_STRUCTURE_INVALID) {
-    return sendStructureRejection(req, res, requestId, validated.error);
+    return sendStructureRejection(req, res, requestId, validated.error, decision);
   }
   if (validated.error) {
     return res.status(validated.error.status).json({
@@ -775,6 +1391,10 @@ export async function handleRequest(req, res, requestId, deps = {}) {
       requestId,
     });
   }
+  if (decision) {
+    return handleCurrentDecision({ req, res, requestId, admin, userId, validated, now, startedAt, deps });
+  }
+
   const input = validated.value;
   const requestPlanSchemaVersion = validated.planSchemaVersion;
   logUnknownExerciseKeys(requestId, validated.unknownExerciseKeys, requestPlanSchemaVersion);
@@ -985,6 +1605,7 @@ export async function handleRequest(req, res, requestId, deps = {}) {
 }
 
 export default async function handler(req, res) {
+  const startedAt = Date.now();
   const requestId = crypto.randomBytes(4).toString('hex');
   const allowedOrigin = applyCorsHeaders(req, res);
 
@@ -994,7 +1615,7 @@ export default async function handler(req, res) {
     }
     if (await enforceMinimumVersion(req, res)) return;
 
-    return await handleRequest(req, res, requestId);
+    return await handleRequest(req, res, requestId, { startedAt });
   } catch (err) {
     console.error('replace-plans unhandled', { requestId, message: err?.message, stack: err?.stack });
     try {

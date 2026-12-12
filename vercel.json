@@ -12,6 +12,9 @@
       "includeFiles": "release/engine_a/ea-20261206-1/{MANIFEST.json,INDEX.json,PINS.json,artifacts/**}",
       "maxDuration": 30
     },
+    "api/replace-plans.js": {
+      "maxDuration": 30
+    },
     "api/gemini.js": {
       "maxDuration": 30
     },
