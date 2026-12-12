@@ -52,12 +52,24 @@ function walk(node, visit) {
   }
 }
 
+const ENGINE_PLAN_CORE_IMPORTS = Object.freeze([
+  '../core/lib/plan/artifactServingV1.js',
+  '../core/lib/plan/trainingCalendarV1.js',
+  '../core/lib/plan/planDataMapperV2.js',
+  '../core/lib/plan/c6ValidatorV1.js',
+]);
+
 function checkSpecifier(spec, importer, root) {
   const coreDir = path.join(root, 'core');
   // Khani, 2026-10-25: exact importer + module pair only; no subtree exception.
   if (path.resolve(importer) === path.join(root, 'api', '_engineProfile.js')
     && spec === '../core/lib/plan/equipmentContract.js') {
     return { resolved: path.join(coreDir, 'lib', 'plan', 'equipmentContract.js'), reason: null };
+  }
+  // Engine A handler: exactly the pinned contract 17.7a set, same exact-pair rule.
+  if (path.resolve(importer) === path.join(root, 'api', 'engine-plan.js')
+    && ENGINE_PLAN_CORE_IMPORTS.includes(spec)) {
+    return { resolved: path.resolve(path.dirname(importer), spec), reason: null };
   }
   if (spec === 'espree' || spec.startsWith('espree/')) {
     return { resolved: null, reason: 'production code must not import espree' };
@@ -182,6 +194,10 @@ describe('analyzeSource controls (in memory)', () => {
       "import '../core/lib/plan/slotPin.js';"],
     ['equipment module imported from another api file', apiFile,
       "import '../core/lib/plan/equipmentContract.js';"],
+    ['Engine A handler importing another core module', path.join(ROOT, 'api', 'engine-plan.js'),
+      "import '../core/lib/plan/slotPin.js';"],
+    ['Engine A validator imported from another api file', apiFile,
+      "import '../core/lib/plan/c6ValidatorV1.js';"],
     ['static import', apiFile, "import { pin } from '../core/lib/plan/slotPin.js';"],
     ['side-effect import', deepFile, "import '../../../core/data/x.js';"],
     ['export all', apiFile, "export * from '../core/x.js';"],
@@ -206,6 +222,9 @@ describe('analyzeSource controls (in memory)', () => {
   const mustNotFlag = [
     ['exact Engine A equipment exception', path.join(ROOT, 'api', '_engineProfile.js'),
       "import { resolveEquipmentCapability } from '../core/lib/plan/equipmentContract.js';"],
+    ...ENGINE_PLAN_CORE_IMPORTS.map((spec) => [
+      'exact Engine A handler pair ' + spec, path.join(ROOT, 'api', 'engine-plan.js'), `import x from '${spec}';`,
+    ]),
     ['normal relative import', apiFile, "import { v } from '../src/lib/profileValidation.js';"],
     ['data string "core"', apiFile, "export const m = { muscle: 'core' };"],
     ['commented import', apiFile, "// import x from '../core/a.js';\nexport const y = 1;"],

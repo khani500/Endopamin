@@ -138,7 +138,7 @@ test.each([undefined, 'invalid deployment'])('U3 deployment %s fails closed befo
   });
 });
 
-test('U4 scrubbed default entries import and the source sentinel blocks generate before fetch', async () => {
+test('U4 scrubbed default entries import, and generate is blocked before fetch by missing env or a closed config', async () => {
   for (const key of Object.keys(process.env)) {
     if (/^(SUPABASE_|VERCEL_|SENTRY_|UPSTASH_|STRIPE_|GEMINI_|GOOGLE_|REVENUECAT_)/.test(key)) {
       vi.stubEnv(key, undefined);
@@ -152,5 +152,10 @@ test('U4 scrubbed default entries import and the source sentinel blocks generate
   ]);
   expect(typeof replacePlans).toBe('function');
   expect(await generate(enginePlan)).toMatchObject({ status: 503, body: UNAVAILABLE });
+  const { createHandler } = await import('../api/engine-plan.js');
+  const closed = createHandler({ minConfig: {
+    enforce: true, rejectMissing: true, ios: { version: '0.0.0', build: 0 }, android: { versionCode: 0 },
+  } });
+  expect(await generate(closed)).toMatchObject({ status: 503, body: UNAVAILABLE });
   expect(fetch).not.toHaveBeenCalled();
 });

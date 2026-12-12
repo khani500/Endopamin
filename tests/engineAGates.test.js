@@ -23,6 +23,14 @@ const COMPLETE = {
   android: { versionCode: 42 },
 };
 
+// The closed case: a config that does not yet name a real release.
+const SENTINEL = {
+  enforce: true,
+  rejectMissing: true,
+  ios: { version: '0.0.0', build: 0 },
+  android: { versionCode: 0 },
+};
+
 function request(headers = {}) {
   return { headers };
 }
@@ -72,11 +80,59 @@ function sizedObject(bytes) {
 }
 
 describe('Engine A minimum-version gate', () => {
-  it('keeps the committed sentinel unavailable for every request', () => {
-    expect(isCompleteMinConfig(ENGINE_A_MIN_CONFIG)).toBe(false);
-    expect(checkEngineAVersion(request())).toEqual({ decision: 'unavailable' });
-    expect(checkEngineAVersion(request({ 'x-endopamin-platform': 'ios' }), { config: ENGINE_A_MIN_CONFIG }))
+  it('keeps a sentinel config unavailable for every request', () => {
+    expect(isCompleteMinConfig(SENTINEL)).toBe(false);
+    expect(checkEngineAVersion(request(), { config: SENTINEL })).toEqual({ decision: 'unavailable' });
+    expect(checkEngineAVersion(request({ 'x-endopamin-platform': 'ios' }), { config: SENTINEL }))
       .toEqual({ decision: 'unavailable' });
+  });
+
+  it('commits complete, frozen 2D floors as the default config', () => {
+    expect(isCompleteMinConfig(ENGINE_A_MIN_CONFIG)).toBe(true);
+    expect(ENGINE_A_MIN_CONFIG).toEqual({
+      enforce: true, rejectMissing: true, ios: { version: '1.0.6', build: 20 }, android: { versionCode: 16 },
+    });
+    for (const part of [ENGINE_A_MIN_CONFIG, ENGINE_A_MIN_CONFIG.ios, ENGINE_A_MIN_CONFIG.android]) {
+      expect(Object.isFrozen(part)).toBe(true);
+    }
+  });
+
+  it.each([
+    ['1.0.6', '20', 'allow'],
+    ['1.0.6', '21', 'allow'],
+    ['1.0.7', '1', 'allow'],
+    ['1.0.6', '19', 'update_required'],
+    ['1.0.5', '99', 'update_required'],
+    ['1.0.7', undefined, 'update_required'],
+  ])('applies the default iOS floor to %s build %s', (version, build, decision) => {
+    const headers = {
+      'x-endopamin-platform': 'ios',
+      'x-endopamin-app-version': version,
+      ...(build === undefined ? {} : { 'x-endopamin-build': build }),
+    };
+    expect(checkEngineAVersion(request(headers)))
+      .toEqual(decision === 'allow' ? { decision } : { decision, platform: 'ios' });
+  });
+
+  it.each([
+    ['16', 'allow'],
+    ['17', 'allow'],
+    ['15', 'update_required'],
+  ])('applies the default Android floor to versionCode %s', (build, decision) => {
+    expect(checkEngineAVersion(request({ 'x-endopamin-platform': 'android', 'x-endopamin-build': build })))
+      .toEqual(decision === 'allow' ? { decision } : { decision, platform: 'android' });
+  });
+
+  it('requires an update for headerless and repeated headers under the default floors', () => {
+    for (const headers of [
+      {},
+      { 'x-endopamin-platform': ['ios'] },
+      { 'x-endopamin-platform': 'ios', 'x-endopamin-app-version': ['1.0.6'], 'x-endopamin-build': '20' },
+      { 'x-endopamin-platform': 'ios', 'x-endopamin-app-version': '1.0.6', 'x-endopamin-build': ['20'] },
+      { 'x-endopamin-platform': 'android', 'x-endopamin-build': ['16'] },
+    ]) {
+      expect(checkEngineAVersion(request(headers)).decision).toBe('update_required');
+    }
   });
 
   it.each([

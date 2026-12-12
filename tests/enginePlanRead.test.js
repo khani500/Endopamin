@@ -1,7 +1,8 @@
 import { createServer, request } from 'node:http';
 import { afterEach, expect, test, vi } from 'vitest';
-import { config, createHandler } from '../api/engine-plan.js';
-import { ENGINE_A_MIN_CONFIG } from '../api/_engineAGates.js';
+import {
+  config, createHandler, REQUIRED_REPORT_DEADLINE_MS, REQUIRED_REPORT_MAX_MS,
+} from '../api/engine-plan.js';
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const OTHER_OWNER = '22222222-2222-4222-8222-222222222222';
@@ -22,6 +23,13 @@ const MIN_CONFIG = {
   rejectMissing: true,
   ios: { version: '2.0.0', build: 100 },
   android: { versionCode: 101 },
+};
+// The closed case: a config that does not yet name a real release.
+const SENTINEL_MIN_CONFIG = {
+  enforce: true,
+  rejectMissing: true,
+  ios: { version: '0.0.0', build: 0 },
+  android: { versionCode: 0 },
 };
 const CLIENT_HEADERS = {
   authorization: 'Bearer owner-token',
@@ -80,6 +88,8 @@ async function start({
   deploymentId,
   exposedLength,
   unreadableEvent,
+  now,
+  reportImpl,
 } = {}) {
   const calls = [];
   let sawVersion = false;
@@ -116,7 +126,10 @@ async function start({
       },
     };
   });
-  const report = vi.fn(() => { calls.push('report'); });
+  const report = vi.fn((...args) => {
+    calls.push('report');
+    return reportImpl?.(...args);
+  });
 
   const handler = createHandler({
     admin: adminMissing ? null : { auth: { getUser: auth }, rpc, from },
@@ -126,9 +139,12 @@ async function start({
     reportError: report,
     rpcTimeoutMs,
     deploymentId,
+    ...(now ? { now } : {}),
   });
 
+  const responses = [];
   const server = createServer((req, res) => {
+    responses.push(res);
     sawVersion = false;
     Object.defineProperty(req, 'body', {
       get() {
@@ -189,7 +205,7 @@ async function start({
     });
   }
 
-  return { send, calls, auth, ip, user, from, rpc, report, signals };
+  return { send, calls, auth, ip, user, from, rpc, report, signals, responses };
 }
 
 function wireBody(response, status) {
@@ -229,7 +245,7 @@ test.each([
   ['allowed origin', 'https://app.endopamin.com', true],
   ['disallowed origin', 'https://example.com', false],
 ])('OPTIONS with %s stops before the version gate', async (_label, origin, allowed) => {
-  const harness = await start({ minConfig: ENGINE_A_MIN_CONFIG });
+  const harness = await start({ minConfig: SENTINEL_MIN_CONFIG });
   const response = await harness.send({ method: 'OPTIONS', headers: { origin } });
   wireBody(response, 204);
   expect(response.headers['access-control-allow-origin']).toBe(allowed ? origin : undefined);
@@ -241,19 +257,26 @@ test.each([
 });
 
 test('GET with the sentinel config returns 405 before the version gate', async () => {
-  const harness = await start({ minConfig: ENGINE_A_MIN_CONFIG });
+  const harness = await start({ minConfig: SENTINEL_MIN_CONFIG });
   const response = await harness.send({ method: 'GET' });
   expect(wireBody(response, 405)).toEqual({ code: 'method_not_allowed' });
   stopped(harness, []);
 });
 
 test.each(['read', 'generate', ...SCHEDULE_ACTIONS, 'unknown'])(
-  'the default sentinel rejects POST %s before all later steps', async (action) => {
-    const harness = await start({ useDefaultMinConfig: true });
+  'a sentinel config rejects POST %s before all later steps', async (action) => {
+    const harness = await start({ minConfig: SENTINEL_MIN_CONFIG });
     expect(wireBody(await harness.send({ body: { action } }), 503)).toEqual(ADMISSION_UNAVAILABLE);
-    stopped(harness, []);
+    stopped(harness, ['version']);
   },
 );
+
+test('the default config answers a headerless client with 426', async () => {
+  const harness = await start({ useDefaultMinConfig: true });
+  const response = await harness.send({ headers: { 'x-endopamin-platform': null } });
+  expect(wireBody(response, 426)).toMatchObject({ outcome: 'update_required', code: 'UPDATE_REQUIRED' });
+  stopped(harness, []);
+});
 
 test.each([
   ['iOS above the floor with missing build', { 'x-endopamin-app-version': '3.0.0', 'x-endopamin-build': null }, 'apps.apple.com'],
@@ -562,6 +585,126 @@ for (const action of ['read', ...SCHEDULE_ACTIONS]) {
     expect(harness.report).toHaveBeenCalledExactlyOnceWith(failure.error, {
       route: 'engine-plan', step: rpc, requestId: JSON.parse(response.text).requestId,
     });
+  });
+}
+
+// Runs one integrity fault with an injected clock. The report wait timer is held, so the
+// test decides when (and whether) it fires.
+async function integrityRun({ action, remainderMs, reportImpl }) {
+  const enteredAt = Date.parse('2026-12-14T00:00:00.000Z');
+  const clock = { t: enteredAt };
+  const failure = rpcError('45417', 'plan_route_decision_required');
+  const expectedWait = Math.min(REQUIRED_REPORT_MAX_MS, remainderMs);
+  const realSetTimeout = globalThis.setTimeout;
+  const held = [];
+  const delays = [];
+  let armed = false;
+  const setSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+    if (armed) delays.push(ms);
+    if (!armed || ms !== expectedWait) return realSetTimeout(callback, ms, ...args);
+    const handle = realSetTimeout(() => {}, 60000);
+    held.push({ callback, handle });
+    return handle;
+  });
+  const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+  try {
+    const harness = await start({
+      now: () => new Date(clock.t),
+      reportImpl,
+      rpcResult: () => {
+        clock.t = enteredAt + REQUIRED_REPORT_DEADLINE_MS - remainderMs;
+        armed = true;
+        return failure;
+      },
+    });
+    let response;
+    const pending = harness.send({ body: { action } }).then((value) => { response = value; });
+    // A test that fails before awaiting the response must not leave an unhandled rejection.
+    pending.catch(() => {});
+    return {
+      harness, failure, held, delays, clearSpy, pending,
+      response: () => response,
+      settle: () => new Promise((resolve) => { realSetTimeout(resolve, 50); }),
+      restore() {
+        for (const { handle } of held) clearTimeout(handle);
+        setSpy.mockRestore();
+        clearSpy.mockRestore();
+      },
+    };
+  } catch (error) {
+    setSpy.mockRestore();
+    clearSpy.mockRestore();
+    throw error;
+  }
+}
+
+function expectIntegrityReport(run, rpc) {
+  expect(wireBody(run.response(), 500)).toEqual(INTERNAL_ERROR);
+  expect(run.harness.report).toHaveBeenCalledExactlyOnceWith(run.failure.error, {
+    route: 'engine-plan', step: rpc, requestId: JSON.parse(run.response().text).requestId,
+  });
+}
+
+for (const action of ['read', ...SCHEDULE_ACTIONS]) {
+  const rpc = action === 'read' ? READ_RPC : SCHEDULE_RPC;
+
+  test.each([
+    ['the full window', 20000, REQUIRED_REPORT_MAX_MS],
+    ['a 500 ms remainder', 500, 500],
+  ])(action + ' waits for a never-settling integrity report only for %s', async (_label, remainderMs, wait) => {
+    const run = await integrityRun({ action, remainderMs, reportImpl: () => new Promise(() => {}) });
+    try {
+      await vi.waitFor(() => expect(run.held).toHaveLength(1));
+      await run.settle();
+      expect(run.response()).toBeUndefined();
+      expect(run.delays.filter((ms) => ms === wait)).toHaveLength(1);
+      run.held[0].callback();
+      await run.pending;
+      expectIntegrityReport(run, rpc);
+      expect(run.clearSpy).toHaveBeenCalledWith(run.held[0].handle);
+    } finally {
+      run.restore();
+    }
+  });
+
+  test.each([
+    ['zero', 0],
+    ['negative', -500],
+  ])(action + ' starts the integrity report without waiting on a %s remainder', async (_label, remainderMs) => {
+    const run = await integrityRun({ action, remainderMs, reportImpl: () => new Promise(() => {}) });
+    try {
+      // Bounded: waits for the report to start, then one event loop turn to drain microtasks.
+      // A handler that armed a report wait is still unanswered here, and no held timer is released.
+      await vi.waitFor(() => expect(run.harness.report).toHaveBeenCalled());
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(run.delays).toEqual([]);
+      expect(run.held).toEqual([]);
+      expect(run.harness.responses).toHaveLength(1);
+      expect(run.harness.responses[0].writableEnded).toBe(true);
+      expect(run.harness.responses[0].statusCode).toBe(500);
+      expect(run.harness.report).toHaveBeenCalledTimes(1);
+      // The response is already sent, so this only reads it from the socket.
+      await run.pending;
+      expectIntegrityReport(run, rpc);
+    } finally {
+      run.restore();
+    }
+  });
+
+  test.each([
+    ['throws synchronously', () => { throw new Error('reporter down'); }],
+    ['rejects', () => Promise.reject(new Error('reporter down'))],
+    ['fulfills early', () => Promise.resolve()],
+  ])(action + ' answers and clears the timer when the integrity reporter %s', async (_label, reportImpl) => {
+    const run = await integrityRun({ action, remainderMs: 20000, reportImpl });
+    try {
+      await run.pending;
+      expectIntegrityReport(run, rpc);
+      expect(run.held).toHaveLength(1);
+      expect(run.clearSpy).toHaveBeenCalledWith(run.held[0].handle);
+    } finally {
+      run.restore();
+    }
   });
 }
 

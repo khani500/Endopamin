@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { readClientVersion } from './_appVersion.js';
 import { evaluateMinVersion, isValidMinVersionConfig } from './_minVersionRule.js';
 
+// The first Mobile release that calls Engine A (2D) is 1.0.6.
 export const ENGINE_A_MIN_CONFIG = Object.freeze({
   enforce: true,
   rejectMissing: true,
-  ios: Object.freeze({ version: '0.0.0', build: 0 }),
-  android: Object.freeze({ versionCode: 0 }),
+  ios: Object.freeze({ version: '1.0.6', build: 20 }),
+  android: Object.freeze({ versionCode: 16 }),
 });
 
 const VERSION_PATTERN = /^\d{1,4}(\.\d{1,4}){0,3}$/;

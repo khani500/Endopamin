@@ -267,14 +267,6 @@ function freshDecisionAllowed(value, { cls, kind, code, engineActive, nutritionV
 
 // postgrest-js 2.105.4 (PostgrestBuilder.then): a failed fetch resolves as
 // { error: { message: '<Name>: <message>', details, hint, code: '' }, data: null, status: 0 }.
-function fetchFailure(result) {
-  const { error } = result;
-  return result.status === 0 && result.data === null
-    && exactKeys(error, ['message', 'details', 'hint', 'code']) && error.code === ''
-    && typeof error.details === 'string' && typeof error.hint === 'string'
-    && matches(error.message, /^[A-Za-z]+: [\s\S]*$/);
-}
-
 function exactKeys(value, keys) {
   return isObject(value) && Object.keys(value).length === keys.length
     && keys.every((key) => Object.hasOwn(value, key));
@@ -556,8 +548,18 @@ function generateRpcError(name, error) {
   return { state: 'malformed' };
 }
 
-function thrownLoss(error) {
-  return error?.name === 'AbortError' || ['ABORT_ERR', 'ETIMEDOUT'].includes(error?.code);
+// The client's envelope for a failed fetch: the same predicate as replace-plans.
+function isFetchLoss(result) {
+  const { error } = result;
+  return result.status === 0 && result.data === null
+    && (!Object.hasOwn(result, 'success') || result.success === false)
+    && exactKeys(error, ['message', 'details', 'hint', 'code']) && error.code === ''
+    && typeof error.details === 'string' && typeof error.hint === 'string'
+    && matches(error.message, /^(TypeError|AbortError|FetchError): [\s\S]*$/);
+}
+
+function isThrownLoss(error) {
+  return error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
 }
 
 function newLeaseToken() {
@@ -704,21 +706,35 @@ async function generatePlan({
     try {
       const result = await withAbort(timeout, (signal) => admin.rpc(name, args).abortSignal(signal));
       if (result === TRANSPORT_TIMEOUT) return { state: 'timeout' };
-      if (!isObject(result)) return { state: 'malformed' };
-      if (result.error != null) return fetchFailure(result) ? { state: 'lost' } : generateRpcError(name, result.error);
-      if (!Object.hasOwn(result, 'data')) return { state: 'malformed' };
+      if (!isObject(result) || !Object.hasOwn(result, 'data') || !Object.hasOwn(result, 'error')) {
+        return { state: 'malformed' };
+      }
+      if (isFetchLoss(result)) return { state: 'lost' };
+      const success = result.error === null;
+      const minimumStatus = success ? 200 : 300;
+      const maximumStatus = success ? 299 : 599;
+      if ((Object.hasOwn(result, 'success') && result.success !== success)
+        || (Object.hasOwn(result, 'status') && (!Number.isInteger(result.status)
+          || result.status < minimumStatus || result.status > maximumStatus))
+        || (!success && result.data !== null)) {
+        return { state: 'malformed' };
+      }
+      if (!success) return generateRpcError(name, result.error);
       if (name === RPC.save && (result.data === null || (Array.isArray(result.data) && result.data.length === 0))) {
         return { state: 'lost' };
       }
       return { state: 'ok', data: result.data };
     } catch (error) {
-      return thrownLoss(error) ? { state: 'lost' } : generateRpcError(name, error);
+      if (isThrownLoss(error)) return { state: 'lost' };
+      // A thrown error counts as a SQL answer only with a recognised code or message.
+      if (error?.code === '45417' || KNOWN_SQL_MESSAGES.has(error?.message)) return generateRpcError(name, error);
+      return { state: 'malformed' };
     }
   }
 
   async function rpcFailure(result, name, reconciling = false) {
-    if (result.state === 'integrity') {
-      await reportRequired(name, 'engine_a_rpc_integrity');
+    if (result.state === 'integrity' || result.state === 'malformed') {
+      await reportRequired(name, 'engine_a_rpc_' + result.state);
       return { status: 500, body: { outcome: 'internal_error' } };
     }
     if (name === RPC.status && (result.state === 'timeout' || (reconciling && result.state === 'lost'))) {
@@ -729,8 +745,9 @@ async function generatePlan({
 
   async function planAdvice(code, reason) {
     const result = await rpc(RPC.usability, { p_user_id: userId });
-    if (result.state === 'integrity') return { failure: await rpcFailure(result, RPC.usability) };
-    if (result.state === 'malformed') return { failure: UNAVAILABLE };
+    if (result.state === 'integrity' || result.state === 'malformed') {
+      return { failure: await rpcFailure(result, RPC.usability) };
+    }
     if (result.state !== 'ok') return { keptPlan: false, nextStep: 'try_later' };
     const value = result.data;
     if (!exactKeys(value, ['outcome', 'kind', 'usable']) || value.outcome !== 'usability'
@@ -1090,11 +1107,18 @@ export function createHandler({
       return send(429, { error: "You're sending requests a little too fast. Please wait a moment and try again.", code: 'rate_limited' });
     }
 
+    // Same bound as a required generate report; a reporter failure cannot change the response.
     async function sendIntegrityError(error, rpc) {
-      try {
-        await report(error, { route: ENDPOINT, step: rpc, requestId });
-      } catch {
-        // A reporter failure cannot change the API's response.
+      const delivery = Promise.resolve().then(() => report(error, { route: ENDPOINT, step: rpc, requestId }))
+        .catch(() => {});
+      const wait = Math.min(REQUIRED_REPORT_MAX_MS, reportDeadlineEndsAt - now().getTime());
+      if (wait > 0) {
+        let timer;
+        try {
+          await Promise.race([delivery, new Promise((resolve) => { timer = setTimeout(resolve, wait); })]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       return send(500, { outcome: 'internal_error' });
     }

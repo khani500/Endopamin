@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
+import { createClient } from '@supabase/supabase-js';
 import { expect, test, vi } from 'vitest';
 import {
   createHandler, RESPONSE_BUDGET_MS, RESPONSE_RESERVE_MS, REQUIRED_REPORT_MAX_MS, REQUIRED_REPORT_DEADLINE_MS,
@@ -751,12 +752,17 @@ const fetchFailure = (name, message, hint = '') => ({
   error: { message: `${name}: ${message}`, details: `${name}: ${message}\n\nCaused by: Error: socket hang up (ECONNRESET)`, hint, code: '' },
 });
 
-test.each(['null', 'empty table', 'network', 'client abort', 'thrown abort', 'timeout'])('lost save via %s retries with the same token and args once', async (loss) => {
+test.each(['null', 'empty table', 'network', 'network without success', 'fetch error', 'client abort', 'thrown abort', 'timeout'])('lost save via %s retries with the same token and args once', async (loss) => {
   const h = harness({ timeoutOverrides: { saveTimeoutMs: 5 }, responses: {
     [RPC.status]: (_args, call) => ok(call === 1 ? { outcome: 'none' } : call === 2 ? admitted : savedStatus),
     [RPC.save]: (_args, call) => {
       if (call === 2) return ok([savedRow]);
       if (loss === 'network') return fetchFailure('TypeError', 'fetch failed');
+      if (loss === 'network without success') {
+        const { success, ...reply } = fetchFailure('TypeError', 'fetch failed');
+        return reply;
+      }
+      if (loss === 'fetch error') return fetchFailure('FetchError', 'fetch failed');
       if (loss === 'client abort') {
         return fetchFailure('AbortError', 'This operation was aborted', 'Request was aborted (timeout or manual cancellation)');
       }
@@ -1497,19 +1503,171 @@ test.each(['workoutPlanId', 'nutritionPlanId'])('a delivered save whose confirmi
   expect(h.decisionInsert).not.toHaveBeenCalled();
 });
 
-test.each([
+// Every malformed reply from a generate RPC ends the sequence: 500, one report, nothing after it.
+function expectMalformed(h, response, name) {
+  expect({ status: response.status, wire: response.wire }).toEqual({ status: 500, wire: { outcome: 'internal_error' } });
+  expect(response.requestId).toMatch(/^[0-9a-f]{8}$/);
+  expect(h.report).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ message: 'engine_a_rpc_malformed' }),
+    { route: 'engine-plan', step: name, requestId: response.requestId },
+  );
+  expect(h.decisionInsert).not.toHaveBeenCalled();
+}
+
+const MALFORMED_AT = {
+  [RPC.save]: [...ADMITTED, RPC.save],
+  [RPC.claim]: [...FRESH, RPC.claim],
+};
+
+const shaped = (change) => () => {
+  const reply = { success: true, data: null, error: null, status: 200 };
+  change(reply);
+  return reply;
+};
+const inherited = (key) => () => {
+  const reply = Object.create({ [key]: null });
+  Object.assign(reply, key === 'data' ? { error: null } : { data: null });
+  return reply;
+};
+
+// A qualifying loss reply in every value, with one field inherited instead of owned.
+const inheritedLoss = (key) => () => {
+  const fields = { status: 0, success: false, data: null, error: { message: 'TypeError: x', details: '', hint: '', code: '' } };
+  const { [key]: inheritedValue, ...own } = fields;
+  return Object.assign(Object.create({ [key]: inheritedValue }), own);
+};
+
+const MALFORMED_REPLIES = [
   ['an error without a code', () => ({ data: null, error: { message: 'connection reset' } })],
   ['a thrown error', () => { throw new Error('connection reset'); }],
+  ['a thrown ETIMEDOUT', () => { throw Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }); }],
+  ['a thrown unrecognised code', () => { throw Object.assign(new Error('boom'), { code: 'XX000' }); }],
   ['a network-shaped error with an HTTP status', () => ({ ...fetchFailure('TypeError', 'fetch failed'), status: 502 })],
   ['a network-shaped error without the empty client code', () => {
     const failure = fetchFailure('TypeError', 'fetch failed');
     return { ...failure, error: { ...failure.error, code: undefined } };
   }],
-])('the save boundary treats %s as malformed with no status call or retry', async (_label, save) => {
-  const h = harness({ responses: { [RPC.save]: save } });
+  ['a loss-shaped reply that claims success', () => ({ ...fetchFailure('TypeError', 'fetch failed'), success: true })],
+  ['a missing data property', () => ({ error: null })],
+  ['a missing error property', () => ({ data: null })],
+  ['an inherited data property', inherited('data')],
+  ['an inherited error property', inherited('error')],
+  ['a loss-shaped reply with inherited data', inheritedLoss('data')],
+  ['a loss-shaped reply with an inherited error', inheritedLoss('error')],
+  ['success true with an error', () => ({ success: true, data: null, error: { code: 'XX000', message: 'x' }, status: 500 })],
+  ['status 200 with an error', () => ({ success: false, data: null, error: { code: 'XX000', message: 'x' }, status: 200 })],
+  ['status 500 without an error', shaped((reply) => { reply.status = 500; })],
+  ['a fractional status', shaped((reply) => { reply.status = 200.5; })],
+  ['an error with data', () => ({ success: false, data: [], error: { code: 'XX000', message: 'x' }, status: 500 })],
+  ['a reply that is not an object', () => undefined],
+  ['an array reply', () => Object.assign([], { data: null, error: null })],
+  ['status 199 without an error', shaped((reply) => { reply.status = 199; })],
+  ['status 300 without an error', shaped((reply) => { reply.status = 300; })],
+  ['status 600 with an error', () => ({ success: false, data: null, error: { code: 'XX000', message: 'x' }, status: 600 })],
+  ...[
+    ['data', (reply) => { reply.data = []; }],
+    ['an extra error key', (reply) => { reply.error.extra = true; }],
+    ['an error code', (reply) => { reply.error.code = 'XX000'; reply.status = 0; }],
+    ['non-text details', (reply) => { reply.error.details = null; }],
+    ['a non-text hint', (reply) => { reply.error.hint = null; }],
+  ].map(([label, change]) => ['a loss-shaped reply with ' + label, () => {
+    const reply = fetchFailure('TypeError', 'fetch failed');
+    change(reply);
+    return reply;
+  }]),
+];
+
+test.each(MALFORMED_REPLIES.flatMap(([label, reply]) => [RPC.save, RPC.claim].map((name) => [name, label, reply])))(
+  '%s treats %s as malformed with no recovery or retry', async (name, _label, reply) => {
+    const h = harness({ responses: { [name]: reply } });
+    expectMalformed(h, await h.send(), name);
+    // No status call follows: nothing is recovered, claimed or saved again.
+    expect(h.calls).toEqual(MALFORMED_AT[name]);
+  },
+);
+
+test.each([
+  ['an initial', 1, [...PREFIX]],
+  ['a reconciling', 2, [...ADMITTED, RPC.save, RPC.status]],
+])('%s status reply that is malformed fails closed', async (_label, failing, calls) => {
+  const h = harness({ responses: {
+    [RPC.status]: (_args, call) => (call === failing ? { data: null } : ok({ outcome: 'none' })),
+  } });
+  expectMalformed(h, await h.send(), RPC.status);
+  expect(h.calls).toEqual(calls);
+});
+
+test('a malformed usability reply fails closed instead of advising the client', async () => {
+  const h = harness({ responses: { [RPC.usability]: () => ({ data: null }) } });
+  expectMalformed(h, await h.send({ ...BASE_BODY, expectedSafetyFingerprint: 'v1:' + REVISION }), RPC.usability);
+  expect(h.calls).toEqual(THROUGH_RPC[RPC.usability]);
+});
+
+test('a thrown recognised SQL message keeps its mapping', async () => {
+  const h = harness({ responses: {
+    [RPC.save]: () => { throw Object.assign(new Error('engine_a_control_missing'), { code: '45417' }); },
+  } });
   expectUnavailable(await h.send());
   expect(h.calls).toEqual([...ADMITTED, RPC.save]);
-  expect(h.named(RPC.claim)).toHaveLength(1);
+  expect(h.report).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['SQLSTATE 45417 with an unknown message', '45417', 'unknown 45417 message'],
+  ['a known message under another SQLSTATE', 'XX000', 'plan_route_decision_required'],
+])('a thrown %s stays an integrity fault', async (_label, code, message) => {
+  const h = harness({ responses: { [RPC.save]: () => { throw Object.assign(new Error(message), { code }); } } });
+  expect(await h.send()).toMatchObject({ status: 500, wire: { outcome: 'internal_error' } });
+  expect(h.report).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ message: 'engine_a_rpc_integrity' }), expect.objectContaining({ step: RPC.save }),
+  );
+  expect(h.calls).toEqual([...ADMITTED, RPC.save]);
+});
+
+test('a thrown ABORT_ERR at save is a lost call and recovers', async () => {
+  const h = harness({ responses: {
+    [RPC.save]: () => { throw Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }); },
+  } });
+  expect((await h.send()).status).toBe(200);
+  expect(h.calls).toEqual([...ADMITTED, RPC.save, RPC.status]);
+  expect(h.report).not.toHaveBeenCalled();
+});
+
+// The installed client builds these envelopes itself from a mocked fetch.
+function installedReply(mockFetch) {
+  const client = createClient('https://example.supabase.co', 'test-key', {
+    auth: { autoRefreshToken: false, persistSession: false },
+    global: { fetch: mockFetch },
+  });
+  return (name) => (args, _call, _normal, signal) => client.rpc(name, args).abortSignal(signal);
+}
+
+const INSTALLED_FAULTS = [
+  ['invalid JSON under HTTP 200', async () => new Response('{not json', { status: 200 })],
+  ['a rejected fetch with SyntaxError', async () => { throw new SyntaxError('x'); }],
+  ['a rejected fetch with Error', async () => { throw new Error('x'); }],
+];
+
+test.each(INSTALLED_FAULTS.flatMap(([label, mock]) => [RPC.save, RPC.claim].map((name) => [name, label, mock])))(
+  'installed client at %s: %s is malformed', async (name, _label, mock) => {
+    const mockFetch = vi.fn(mock);
+    const h = harness({ responses: {
+      [name]: (args, call, normal, signal) => installedReply(mockFetch)(name)(args, call, normal, signal),
+    } });
+    expectMalformed(h, await h.send(), name);
+    expect(h.calls).toEqual(MALFORMED_AT[name]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('installed client: a rejected TypeError at save is still a lost call that recovers', async () => {
+  const mockFetch = vi.fn(async () => { throw new TypeError('fetch failed'); });
+  const h = harness({ responses: {
+    [RPC.save]: (args, call, normal, signal) => installedReply(mockFetch)(RPC.save)(args, call, normal, signal),
+  } });
+  expect(await h.send()).toMatchObject({ status: 200, wire: { outcome: 'saved', receipt } });
+  expect(h.calls).toEqual([...ADMITTED, RPC.save, RPC.status]);
+  expect(mockFetch).toHaveBeenCalledTimes(1);
   expect(h.report).not.toHaveBeenCalled();
 });
 
